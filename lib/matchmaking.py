@@ -26,6 +26,9 @@ NO_CANDIDATE_DELAY = minutes(15)
 MAX_OPPONENT_RATE_LIMIT_RETRIES = 3
 
 
+forever = years(1000)
+
+
 class Matchmaking:
     """Challenge other bots."""
 
@@ -46,7 +49,7 @@ class Matchmaking:
         self.retryable_challenge_error = False
 
         # Maximum time between challenges, even if there are active games
-        self.max_wait_time = minutes(10) if self.matchmaking_cfg.allow_during_games else years(10)
+        self.max_wait_time = minutes(10) if self.matchmaking_cfg.allow_during_games else forever
         self.challenge_id = ""
         self.challenge_targets: dict[str, str] = {}
         self.challenge_modes: dict[str, str] = {}
@@ -69,12 +72,36 @@ class Matchmaking:
 
         self.online_block_list = OnlineBlocklist(self.matchmaking_cfg.online_block_list)
 
+        self.local_block_list: Path | None = None
+        self.permablock = bool(self.matchmaking_cfg.challenge_decliner_file_name)
+        if self.permablock:
+            self.local_block_list = Path(self.matchmaking_cfg.challenge_decliner_file_name)
+            self.read_local_block_list()
+
+    def read_local_block_list(self) -> None:
+        """Read the local block list file and reload blocks from previous session."""
+        if not self.local_block_list or not self.local_block_list.exists():
+            return
+
+        if not self.local_block_list.is_file():
+            raise ValueError(
+                f"Configuration matchmaking: challenge_decliner_file_name: {self.local_block_list} is not a file.")
+
+        logger.debug(f"Reading challenge decliner block list: {self.local_block_list}")
+        with self.local_block_list.open(encoding="utf8") as local_list:
+            for line_raw in local_list:
+                line = line_raw.strip()
+                if not line:
+                    continue
+
+                name, reason = line.split(",")
+                self.add_challenge_filter(name, reason, forever, add_to_file=False)
+
     def should_create_challenge(self) -> bool:
         """Whether we should create a challenge."""
         matchmaking_enabled = self.matchmaking_cfg.allow_matchmaking
-        time_has_passed = (self.last_game_ended_delay.is_expired()
-                           and self.rate_limit_timer.is_expired()
-                           and self.no_candidate_timer.is_expired())
+        rate_limit_ok = self.rate_limit_timer.is_expired() and self.no_candidate_timer.is_expired()
+        time_has_passed = self.last_game_ended_delay.is_expired()
         challenge_expired = self.last_challenge_created_delay.is_expired() and self.challenge_id
         min_wait_time_passed = self.last_challenge_created_delay.time_since_reset() > self.min_wait_time
         if challenge_expired:
@@ -84,7 +111,7 @@ class Matchmaking:
             logger.info(f"Challenge id {self.challenge_id} cancelled.")
             self.discard_challenge(self.challenge_id)
             self.show_earliest_challenge_time()
-        return bool(matchmaking_enabled and (time_has_passed or challenge_expired) and min_wait_time_passed)
+        return bool(matchmaking_enabled and rate_limit_ok and (time_has_passed or challenge_expired) and min_wait_time_passed)
 
     def start_last_game_ended_delay(self) -> None:
         """Start the post-game matchmaking cadence."""
@@ -138,7 +165,8 @@ class Matchmaking:
             timeout = cast(datetime.timedelta, response.get("rate_limit_timeout"))
             self.rate_limit_timer = Timer(timeout)
         elif response.get("opponent_is_rate_limited"):
-            self.add_challenge_filter(username, "", response.get("rate_limit_timeout"))
+            timeout = cast(datetime.timedelta, response.get("rate_limit_timeout"))
+            self.add_challenge_filter(username, "", timeout)
             self.retryable_challenge_error = True
         elif self.is_permanent_opponent_error_response(response):
             self.add_to_block_list(username)
@@ -305,19 +333,30 @@ class Matchmaking:
         value: str = config.lookup(parameter)
         return value if value != "random" else random.choice(choices)
 
-    def challenge(self, active_games: set[str], challenge_queue: MULTIPROCESSING_LIST_TYPE, max_games: int) -> None:
+    def challenge(self, active_games: dict[str, str], challenge_queue: MULTIPROCESSING_LIST_TYPE,
+                  max_bot_games: int) -> None:
         """
         Challenge an opponent.
 
-        :param active_games: The games that the bot is playing.
+        :param active_games: The games that the bot is playing (game ID -> opponent name).
         :param challenge_queue: The queue containing the challenges.
-        :param max_games: The maximum allowed number of simultaneous games.
+        :param max_bot_games: The maximum allowed number of simultaneous games against bots.
         """
-        max_games_for_matchmaking = max_games if self.matchmaking_cfg.allow_during_games else min(1, max_games)
-        game_count = len(active_games) + len(challenge_queue)
-        if (game_count >= max_games_for_matchmaking
-                or (game_count > 0 and self.last_challenge_created_delay.time_since_reset() < self.max_wait_time)
-                or not self.should_create_challenge()):
+        if not self.should_create_challenge():
+            return
+
+        # If matchmaking is not allowed while playing other games, don't create
+        # a challenge when any game (against a bot or a human) is in progress.
+        if not self.matchmaking_cfg.allow_during_games and active_games:
+            return
+
+        # Count only games against bots: matchmaking only challenges bots, and
+        # human games must not count toward the bot-game limit (otherwise a bot
+        # whose slots are filled by humans would stop matchmaking even though
+        # bot slots remain free).
+        bot_game_count = model.Player.count_bot_games(active_games) + len(challenge_queue)
+        if (bot_game_count >= max_bot_games
+                or (bot_game_count > 0 and self.last_challenge_created_delay.time_since_reset() < self.max_wait_time)):
             return
 
         logger.info("Challenging a random bot")
@@ -370,13 +409,18 @@ class Matchmaking:
 
     def add_to_block_list(self, username: str) -> None:
         """Add a bot to the blocklist."""
-        self.add_challenge_filter(username, "", years(10))
+        self.add_challenge_filter(username, "", forever, add_to_file=False)
 
     def in_block_list(self, username: str) -> bool:
         """Check if an opponent is in the block list to prevent future challenges."""
         return (not self.should_accept_challenge(username, "")) or username in self.online_block_list
 
-    def add_challenge_filter(self, username: str, game_aspect: str, timeout: datetime.timedelta | None = None) -> None:
+    def add_challenge_filter(self,
+                             username: str,
+                             game_aspect: str,
+                             timeout: datetime.timedelta | None = None,
+                             *,
+                             add_to_file: bool = False) -> None:
         """
         Prevent creating another challenge for a timeout when an opponent has declined a challenge.
 
@@ -387,6 +431,9 @@ class Matchmaking:
         """
         self.challenge_type_acceptable[(username, game_aspect)] = Timer(timeout or DEFAULT_DECLINE_COOLDOWN)
         self.save_state()
+        if add_to_file and self.local_block_list:
+            with self.local_block_list.open("a", encoding="utf8") as block_list:
+                block_list.write(f"{username},{game_aspect}\n")
 
     def should_accept_challenge(self, username: str, game_aspect: str) -> bool:
         """
@@ -588,16 +635,19 @@ class Matchmaking:
         if reason_key not in decline_details:
             logger.warning(f"Unknown decline reason received: {reason_key}")
         if reason_key == "nobot":
-            self.add_to_block_list(opponent.name)
+            self.add_challenge_filter(opponent.name, "", forever, add_to_file=True)
             logger.info(f"Added {opponent} to the matchmaking block list.")
             self.show_earliest_challenge_time()
             return
         game_problem = decline_details.get(reason_key, "") if self.challenge_filter == FilterType.FINE else ""
-        self.add_challenge_filter(opponent.name, game_problem)
-        logger.info(f"Will not challenge {opponent} to another {game_problem}".strip() + " game for 6 hours.")
+        timeout = forever if self.permablock else DEFAULT_DECLINE_COOLDOWN
+        self.add_challenge_filter(opponent.name, game_problem, timeout, add_to_file=True)
+        time_span = "" if self.permablock else " for 6 hours"
+        logger.info(f"Will not challenge {opponent} to another {game_problem}".strip() + f" game{time_span}.")
         if reason_key in {"rated", "casual"} and challenge_mode != "random":
-            self.add_challenge_filter(opponent.name, "")
-            logger.info(f"Will not challenge {opponent} again for 6 hours because only "
+            self.add_challenge_filter(opponent.name, "", timeout, add_to_file=True)
+            duration = "permanently" if self.permablock else "for 6 hours"
+            logger.info(f"Will not challenge {opponent} again {duration} because only "
                         f"{challenge_mode} matchmaking is configured.")
 
         self.show_earliest_challenge_time()

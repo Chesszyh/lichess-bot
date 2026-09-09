@@ -4,6 +4,7 @@ from pytest import MonkeyPatch
 from pathlib import Path
 from lib.matchmaking import game_category, Matchmaking
 from lib.config import Configuration
+from lib.timer import Timer, seconds
 from lib.lichess_types import UserProfileType
 from lib.timer import Timer, days, hours, minutes, years
 import random
@@ -202,6 +203,27 @@ def test_get_random_config_value__returns_specific_value() -> None:
     assert result == "atomic", f"Expected 'atomic' but got '{result}'"
 
 
+def test_should_create_challenge_respects_rate_limit_when_previous_challenge_expired() -> None:
+    """An expired previous challenge should not bypass the challenge rate-limit timer."""
+    mock_li = Mock()
+    mock_config = Configuration({
+        "challenge": {"variants": ["standard"]},
+        "matchmaking": {
+            "allow_matchmaking": True,
+            "block_list": [],
+            "online_block_list": [],
+            "challenge_timeout": 0
+        }
+    })
+    mock_user_profile: UserProfileType = {"username": "testbot", "perfs": {}}
+    matchmaking = Matchmaking(mock_li, mock_config, mock_user_profile)
+    matchmaking.challenge_id = "challenge-id"
+    matchmaking.last_challenge_created_delay.starting_time -= 100
+    matchmaking.rate_limit_timer = Timer(seconds(60))
+
+    assert matchmaking.should_create_challenge() is False
+
+
 def test_get_random_config_value__returns_from_choices_when_random() -> None:
     """Test that get_random_config_value returns a value from choices when config value is 'random'."""
     # Create mock objects
@@ -383,7 +405,7 @@ def test_declined_challenge__nobot_adds_opponent_to_long_term_blocklist() -> Non
 
     assert matchmaking.in_block_list("NoBotGuy")
     assert not matchmaking.should_accept_challenge("NoBotGuy", "")
-    assert matchmaking.challenge_type_acceptable[("NoBotGuy", "")].duration == years(10)
+    assert matchmaking.challenge_type_acceptable[("NoBotGuy", "")].duration == years(1000)
 
 
 def test_declined_challenge__uses_configured_challenge_cadence(monkeypatch: MonkeyPatch) -> None:
@@ -655,7 +677,7 @@ def test_challenge_sequence__creation_then_decline_clears_metadata_and_blocks_de
         }
     }
 
-    matchmaking.challenge(set(), [], 1)
+    matchmaking.challenge({}, [], 1)
     matchmaking.declined_challenge(event)
 
     assert matchmaking.challenge_id == ""
@@ -711,7 +733,7 @@ def test_challenge__retries_next_candidate_when_opponent_is_rate_limited(monkeyp
     monkeypatch.setattr(matchmaking.no_candidate_timer, "is_expired", lambda: True)
     monkeypatch.setattr(matchmaking.last_challenge_created_delay, "time_since_reset", lambda: minutes(2))
 
-    matchmaking.challenge(set(), [], 1)
+    matchmaking.challenge({}, [], 1)
 
     assert mock_li.challenge.call_args_list[0].args[0] == "RateLimitedBot"
     assert mock_li.challenge.call_args_list[1].args[0] == "ReadyBot"
@@ -762,13 +784,13 @@ def test_challenge__retries_next_candidate_when_opponent_requires_friendship(mon
     monkeypatch.setattr(matchmaking.no_candidate_timer, "is_expired", lambda: True)
     monkeypatch.setattr(matchmaking.last_challenge_created_delay, "time_since_reset", lambda: minutes(2))
 
-    matchmaking.challenge(set(), [], 1)
+    matchmaking.challenge({}, [], 1)
 
     assert mock_li.challenge.call_args_list[0].args[0] == "FriendOnlyBot"
     assert mock_li.challenge.call_args_list[1].args[0] == "ReadyBot"
     assert matchmaking.challenge_id == "ready123"
     assert not matchmaking.should_accept_challenge("FriendOnlyBot", "")
-    assert matchmaking.challenge_type_acceptable[("FriendOnlyBot", "")].duration == years(10)
+    assert matchmaking.challenge_type_acceptable[("FriendOnlyBot", "")].duration == years(1000)
 
 
 def test_challenge__retries_next_candidate_when_opponent_cannot_be_challenged(monkeypatch: MonkeyPatch) -> None:
@@ -814,13 +836,13 @@ def test_challenge__retries_next_candidate_when_opponent_cannot_be_challenged(mo
     monkeypatch.setattr(matchmaking.no_candidate_timer, "is_expired", lambda: True)
     monkeypatch.setattr(matchmaking.last_challenge_created_delay, "time_since_reset", lambda: minutes(2))
 
-    matchmaking.challenge(set(), [], 1)
+    matchmaking.challenge({}, [], 1)
 
     assert mock_li.challenge.call_args_list[0].args[0] == "CannotChallengeBot"
     assert mock_li.challenge.call_args_list[1].args[0] == "ReadyBot"
     assert matchmaking.challenge_id == "ready123"
     assert not matchmaking.should_accept_challenge("CannotChallengeBot", "")
-    assert matchmaking.challenge_type_acceptable[("CannotChallengeBot", "")].duration == years(10)
+    assert matchmaking.challenge_type_acceptable[("CannotChallengeBot", "")].duration == years(1000)
 
 
 def test_challenge__retries_next_candidate_when_challenge_response_has_no_id(monkeypatch: MonkeyPatch) -> None:
@@ -866,7 +888,7 @@ def test_challenge__retries_next_candidate_when_challenge_response_has_no_id(mon
     monkeypatch.setattr(matchmaking.no_candidate_timer, "is_expired", lambda: True)
     monkeypatch.setattr(matchmaking.last_challenge_created_delay, "time_since_reset", lambda: minutes(2))
 
-    matchmaking.challenge(set(), [], 1)
+    matchmaking.challenge({}, [], 1)
 
     assert mock_li.challenge.call_args_list[0].args[0] == "NoIdBot"
     assert mock_li.challenge.call_args_list[1].args[0] == "ReadyBot"
@@ -910,7 +932,7 @@ def test_challenge_sequence__creation_then_cancellation_clears_metadata_and_cool
     monkeypatch.setattr(matchmaking.last_game_ended_delay, "is_expired", lambda: True)
     monkeypatch.setattr(matchmaking.last_challenge_created_delay, "time_since_reset", lambda: minutes(2))
 
-    matchmaking.challenge(set(), [], 1)
+    matchmaking.challenge({}, [], 1)
     matchmaking.cancelled_challenge({"challenge": {"id": "abc123"}})
 
     assert matchmaking.challenge_id == ""

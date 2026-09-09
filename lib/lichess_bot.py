@@ -385,15 +385,16 @@ def start(li: lichess.Lichess, user_profile: UserProfileType, config: Configurat
             resource_monitor_process.join()
 
 
-def log_proc_count(change: str, active_games: set[str]) -> None:
+def log_proc_count(change: str, active_games: dict[str, str]) -> None:
     """
     Log the number of active games and their IDs.
 
     :param change: Either "Freed", "Used", or "Queued".
-    :param active_games: A set containing the IDs of the active games.
+    :param active_games: A dict mapping active game IDs to opponent names.
     """
     symbol = "+++" if change == "Freed" else "---"
-    logger.info(f"{symbol} Process {change}. Count: {len(active_games)}. IDs: {active_games or None}")
+    game_ids = set(active_games) or None
+    logger.info(f"{symbol} Process {change}. Count: {len(active_games)}. IDs: {game_ids}")
 
 
 def mark_game_finished(finished_game_ids: FINISHED_GAMES_TYPE, game_id: str) -> None:
@@ -436,6 +437,8 @@ def lichess_bot_main(li: lichess.Lichess,
     :param one_game: Whether the bot should play only one game. Only used in `test_bot/test_bot.py` to test lichess-bot.
     """
     max_games = config.challenge.concurrency
+    reserved_for_humans = min(config.challenge.games_reserved_for_humans, max_games)
+    max_bot_games = max_games - reserved_for_humans
 
     one_game_completed = False
 
@@ -444,7 +447,7 @@ def lichess_bot_main(li: lichess.Lichess,
     startup_correspondence_games = [game["gameId"]
                                     for game in all_games
                                     if game["speed"] == "correspondence"]
-    active_games = {game["gameId"]
+    active_games = {game["gameId"]: game["opponent"]["username"]
                     for game in all_games
                     if game["gameId"] not in startup_correspondence_games}
     started_games: set[str] = set()
@@ -485,7 +488,7 @@ def lichess_bot_main(li: lichess.Lichess,
                 control_stream_state.last_activity.reset()
 
             if event["type"] == "local_game_done":
-                active_games.discard(event["game"]["id"])
+                active_games.pop(event["game"]["id"], None)
                 started_games.discard(event["game"]["id"])
                 pending_games.discard(event["game"]["id"])
                 clear_finished_game(play_game_args["finished_game_ids"], event["game"]["id"])
@@ -506,7 +509,7 @@ def lichess_bot_main(li: lichess.Lichess,
                 matchmaker.declined_challenge(event)
             elif event["type"] == "challengeCanceled":
                 matchmaker.cancelled_challenge(event)
-                active_games.discard(event["challenge"]["id"])
+                active_games.pop(event["challenge"]["id"], None)
                 started_games.discard(event["challenge"]["id"])
                 pending_games.discard(event["challenge"]["id"])
                 log_proc_count("Freed", active_games)
@@ -533,9 +536,9 @@ def lichess_bot_main(li: lichess.Lichess,
                                              started_games,
                                              max_games,
                                              pending_games)
-            accept_challenges(li, challenge_queue, active_games, max_games)
+            accept_challenges(li, challenge_queue, active_games, max_games, max_bot_games)
             arena_manager.tick(active_games, challenge_queue, max_games)
-            matchmaker.challenge(active_games, challenge_queue, max_games)
+            matchmaker.challenge(active_games, challenge_queue, max_bot_games)
             check_online_status(li, user_profile, last_check_online_time)
             ensure_control_stream_live(control_stream_state, control_queue, li)
             sync_resource_active_games(resource_active_games, active_games)
@@ -545,12 +548,12 @@ def lichess_bot_main(li: lichess.Lichess,
         close_pool(pool, active_games, config)
 
 
-def sync_resource_active_games(resource_active_games: RESOURCE_ACTIVE_GAMES_TYPE, active_games: set[str]) -> None:
+def sync_resource_active_games(resource_active_games: RESOURCE_ACTIVE_GAMES_TYPE, active_games: dict[str, str]) -> None:
     """Sync active game IDs to the resource monitor process."""
     resource_active_games[:] = sorted(active_games)
 
 
-def close_pool(pool: POOL_TYPE, active_games: set[str], config: Configuration) -> None:
+def close_pool(pool: POOL_TYPE, active_games: dict[str, str], config: Configuration) -> None:
     """Shut down pool after possibly waiting on games to finish depending on the configuration."""
     if config.quit_after_all_games_finish:
         if active_games:
@@ -598,7 +601,7 @@ def check_in_on_correspondence_games(pool: POOL_TYPE,
                                      correspondence_queue: CORRESPONDENCE_QUEUE_TYPE,
                                      challenge_queue: MULTIPROCESSING_LIST_TYPE,
                                      play_game_args: PlayGameArgsType,
-                                     active_games: set[str],
+                                     active_games: dict[str, str],
                                      started_games: set[str],
                                      max_games: int,
                                      pending_games: set[str]) -> None:
@@ -618,31 +621,40 @@ def check_in_on_correspondence_games(pool: POOL_TYPE,
         correspondence_games_to_start -= 1
         correspondence_queue.task_done()
         pending_games.discard(game_id)
-        start_game_thread(active_games, started_games, game_id, play_game_args, pool)
+        start_game_thread(active_games, started_games, game_id, "", play_game_args, pool)
 
 
-def start_low_time_games(low_time_games: list[GameType], active_games: set[str], started_games: set[str], max_games: int,
+def start_low_time_games(low_time_games: list[GameType], active_games: dict[str, str], started_games: set[str], max_games: int,
                          pool: POOL_TYPE, play_game_args: PlayGameArgsType, pending_games: set[str]) -> None:
     """Start the games based on how much time we have left."""
     low_time_games.sort(key=lambda g: g.get("secondsLeft", math.inf))
     while low_time_games and len(active_games) < max_games:
-        game_id = low_time_games.pop(0)["id"]
+        low_time_game = low_time_games.pop(0)
+        game_id = low_time_game["id"]
+        opponent_name = low_time_game.get("opponent", {}).get("username", "")
         pending_games.discard(game_id)
-        start_game_thread(active_games, started_games, game_id, play_game_args, pool)
+        start_game_thread(active_games, started_games, game_id, opponent_name, play_game_args, pool)
 
 
-def accept_challenges(li: lichess.Lichess, challenge_queue: MULTIPROCESSING_LIST_TYPE, active_games: set[str],
-                      max_games: int) -> None:
+def accept_challenges(li: lichess.Lichess, challenge_queue: MULTIPROCESSING_LIST_TYPE, active_games: dict[str, str],
+                      max_games: int, max_bot_games: int) -> None:
     """Accept a challenge."""
     while len(active_games) < max_games and challenge_queue:
-        chlng = challenge_queue.pop(0)
+        chlng = challenge_queue[0]
         if chlng.from_self:
+            challenge_queue.pop(0)
             continue
 
+        # Reserve slots for humans: don't accept a bot challenge if doing so
+        # would exceed the bot-game limit, but keep looking for human ones.
+        if chlng.challenger.is_bot and model.Player.count_bot_games(active_games) >= max_bot_games:
+            break
+
+        challenge_queue.pop(0)
         try:
             logger.info(f"Accept {chlng}")
             li.accept_challenge(chlng.id)
-            active_games.add(chlng.id)
+            active_games[chlng.id] = chlng.challenger.name
             log_proc_count("Queued", active_games)
         except (HTTPError, ReadTimeout) as exception:
             if isinstance(exception, HTTPError) and exception.response is not None and exception.response.status_code == 404:
@@ -694,17 +706,17 @@ def game_stream_still_needed_after_error(li: lichess.Lichess, game_id: str, erro
     return stream_still_needed
 
 
-def start_game_thread(active_games: set[str], started_games: set[str], game_id: str,
+def start_game_thread(active_games: dict[str, str], started_games: set[str], game_id: str, opponent_name: str,
                       play_game_args: PlayGameArgsType, pool: POOL_TYPE) -> None:
     """Start a game thread."""
-    active_games.add(game_id)
+    active_games[game_id] = opponent_name
     started_games.add(game_id)
     clear_finished_game(play_game_args["finished_game_ids"], game_id)
     log_proc_count("Used", active_games)
     play_game_args["game_id"] = game_id
 
     def game_error_handler(error: BaseException) -> None:
-        logger.exception("Game ended due to error:", exc_info=error)
+        logger.error("Game ended due to error:", exc_info=error)
         control_queue = play_game_args["control_queue"]
         pgn_queue = play_game_args["pgn_queue"]
         li = play_game_args["li"]
@@ -724,7 +736,7 @@ def start_game(event: EventType,
                config: Configuration,
                startup_correspondence_games: list[str],
                correspondence_queue: CORRESPONDENCE_QUEUE_TYPE,
-               active_games: set[str],
+               active_games: dict[str, str],
                started_games: set[str],
                low_time_games: list[GameType],
                pending_games: set[str]) -> None:
@@ -737,7 +749,7 @@ def start_game(event: EventType,
     :param config: The config the bot will use.
     :param startup_correspondence_games: A list of correspondence games that have to be started.
     :param correspondence_queue: The queue that correspondence games are added to, to be started.
-    :param active_games: A set of all the games that aren't correspondence games.
+    :param active_games: The active non-correspondence game IDs mapped to opponent names.
     :param started_games: Games that already have a running worker.
     :param low_time_games: A list of games, in which we don't have much time remaining.
     """
@@ -756,7 +768,8 @@ def start_game(event: EventType,
             low_time_games.append(event["game"])
         startup_correspondence_games.remove(game_id)
     else:
-        start_game_thread(active_games, started_games, game_id, play_game_args, pool)
+        opponent_name = event["game"].get("opponent", {}).get("username", "")
+        start_game_thread(active_games, started_games, game_id, opponent_name, play_game_args, pool)
 
 
 def enough_time_to_queue(event: EventType, config: Configuration) -> bool:

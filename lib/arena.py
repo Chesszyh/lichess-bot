@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any
 
 from lib.config import Configuration
@@ -33,7 +33,7 @@ class ArenaManager:
         self.team_check_timer = Timer()
         self.known_team_ids: set[str] | None = None
 
-    def tick(self, active_games: set[str], challenge_queue: Sequence[Any], max_games: int) -> None:
+    def tick(self, active_games: Collection[str], challenge_queue: Sequence[Any], max_games: int) -> None:
         """Join one suitable arena when there is free capacity."""
         if not self.config.enabled:
             return

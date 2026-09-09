@@ -338,6 +338,7 @@ def insert_default_values(CONFIG: CONFIG_DICT_TYPE) -> None:
     set_config_default(CONFIG, "engine", "rating_control", key="min_elo", default=1320)
     set_config_default(CONFIG, "engine", "rating_control", key="max_elo", default=3190)
     set_config_default(CONFIG, "challenge", key="concurrency", default=1)
+    set_config_default(CONFIG, "challenge", key="games_reserved_for_humans", default=0)
     set_config_default(CONFIG, "challenge", key="sort_by", default="best")
     set_config_default(CONFIG, "challenge", key="preference", default="none")
     set_config_default(CONFIG, "challenge", key="accept_bot", default=False)
@@ -367,6 +368,7 @@ def insert_default_values(CONFIG: CONFIG_DICT_TYPE) -> None:
     set_config_default(CONFIG, "matchmaking", key="include_challenge_block_list", default=False, force_empty_values=True)
     set_config_default(CONFIG, "matchmaking", key="state_file", default="runtime_state/matchmaking_state.json",
                        force_empty_values=True)
+    set_config_default(CONFIG, "matchmaking", key="challenge_decliner_file_name", default=False, force_empty_values=True)
     default_filter = (CONFIG.get("matchmaking") or {}).get("delay_after_decline") or FilterType.NONE.value
     set_config_default(CONFIG, "matchmaking", key="challenge_filter", default=default_filter, force_empty_values=True)
     set_config_default(CONFIG, "matchmaking", key="allow_matchmaking", default=False)
@@ -406,6 +408,7 @@ def process_block_list(CONFIG: CONFIG_DICT_TYPE) -> None:
     """
     if CONFIG["matchmaking"]["include_challenge_block_list"]:
         CONFIG["matchmaking"]["block_list"].extend(CONFIG["challenge"]["block_list"])
+        CONFIG["matchmaking"]["online_block_list"].extend(CONFIG["challenge"]["online_block_list"])
 
 
 def log_config(CONFIG: CONFIG_DICT_TYPE, alternate_log_function: Callable[[str], Any] | None = None) -> None:
@@ -471,6 +474,15 @@ def validate_config(CONFIG: CONFIG_DICT_TYPE) -> None:
 
     config_warn(CONFIG["challenge"]["concurrency"] > 0, "With challenge.concurrency set to 0, the bot won't accept or create "
                                                         "any challenges.")
+
+    config_assert(0 <= CONFIG["challenge"]["games_reserved_for_humans"] <= CONFIG["challenge"]["concurrency"],
+                  "challenge.games_reserved_for_humans must be between 0 and challenge.concurrency.")
+
+    config_warn(CONFIG["challenge"]["games_reserved_for_humans"] == 0
+                or CONFIG["challenge"]["preference"] == "human",
+                'challenge.games_reserved_for_humans reserves slots for humans, but challenge.preference is not '
+                '"human", so human challenges may be stalled behind bot challenges in the queue. Set '
+                'challenge.preference to "human" to prioritize human challengers.')
 
     config_assert(CONFIG["challenge"]["sort_by"] in ["best", "first"], "challenge.sort_by can be either `first` or `best`.")
     config_assert(CONFIG["challenge"]["preference"] in ["none", "human", "bot"],
