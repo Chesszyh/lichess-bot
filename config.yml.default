@@ -28,8 +28,114 @@ engine:                            # Engine settings.
     selection: "weighted_random"   # Move selection is one of "weighted_random", "uniform_random" or "best_move" (but not below the min_weight in the 2nd and 3rd case).
     max_depth: 20                  # How many moves from the start to take from the book.
     normalization: "none"          # Normalization method for the book weights. One of "none", "sum", or "max".
+    avoid_moves: []                # Optional list of book moves to skip after a SAN move sequence, e.g. [{after: "e4 e5", moves: ["Nf3"]}].
+    book_exit_lockout_plies: 0     # After avoid_moves filter every current book move, skip Polyglot for this many plies. 0 disables this.
+    opponent_selection:            # Optional overrides by opponent type. Any omitted key falls back to the base polyglot config above.
+      bot:
+        max_depth_by_speed:        # Optional speed-specific book depths for sharp bot-vs-bot games.
+          bullet: 4
+          blitz: 4
+        color_selection:           # Optional overrides by the bot's color after opponent-specific settings are applied.
+          black:
+            max_depth_by_speed:    # Black-side bot games often enter sharper booked defenses; 0 disables local book.
+              bullet: 0
+              blitz: 0
+#     human:
+#       selection: "uniform_random"
+#       min_weight: 25
+#       max_depth: 8
+#     bot:
+#       book:
+#         standard:
+#           - engines/strongest-book.bin
+#       selection: "best_move"
+#       min_weight: 20
+#       max_depth: 12
+#       book_exit_lockout_plies: 4
+#       avoid_moves:
+#         - after: "e4 e5 Nf3 Nc6"
+#           moves: ["Bb5"]
+
+  shallow_search_guard:
+    enabled: false                 # If a realtime search returns below min_depth while enough clock remains, run one short extra search.
+    speeds:
+      - bullet
+    min_depth: 10
+    # Depth threshold to use instead of min_depth for rated games vs stronger BOT opponents
+    # at or above high_rated_bot_min_rating.
+    high_rated_bot_min_depth: 10
+    high_rated_bot_min_rating: 3000
+    extra_movetime_ms: 500
+    min_clock_ms: 15000
+    min_ply: 8
+
+  repetition_guard_use_previous_score: false # Fast rated games can avoid immediate draw roots using the previous score.
+  repetition_guard:
+    enabled: false                 # Exclude moves that immediately trigger a threefold repetition when other legal moves exist.
+    speeds:
+      - bullet
+      - blitz
+    min_rating_gap: 0              # Only avoid immediate repetitions when our rating minus the opponent rating is at least this value. Use a negative value to also avoid repetitions against slightly higher-rated opponents.
+    max_score_loss_cp: 200         # Keep the repeating move if the best non-repeating alternative loses more than this many centipawns.
+    avoid_opponent_immediate_claim: false # If true, also avoid moves that let the opponent claim a threefold repetition on the next move.
+    clock_advantage_override_enabled: false # If true, allow repetition avoidance despite min_rating_gap when the bot has a large clock edge.
+    clock_advantage_override_speeds: [bullet, blitz] # Speeds where the repetition clock-advantage override applies.
+    clock_advantage_override_opponent_ms: 40000 # Opponent clock threshold for overriding the repetition rating gate.
+    clock_advantage_override_min_ms: 60000 # Minimum bot clock advantage for overriding the repetition rating gate.
+
+  bullet_time_management:
+    winning_mate_clock_threshold_ms: 0 # If positive, use winning_mate_clock_ms after a previous engine search found a forced mate and the bot clock is below this value.
+    winning_mate_clock_ms: 0           # Exact movetime cap for converting a known forced mate in fast games.
+    winning_score_threshold_cp: 0      # If positive, use winning_score_clock_ms after a previous engine search scored at least this many centipawns.
+    winning_score_clock_threshold_ms: 0 # Bot clock threshold for the winning-score cap.
+    winning_score_clock_ms: 0          # Exact movetime cap for converting a large advantage in fast games.
+    equal_simplified_score_threshold_cp: 0 # If positive, cap stable equal simplified fast-game positions after a near-zero previous score.
+    equal_simplified_piece_threshold: 0 # Maximum pieces on board for the equal simplified cap.
+    equal_simplified_clock_threshold_ms: 0 # Bot clock threshold for the equal simplified cap.
+    equal_simplified_clock_ms: 0       # Movetime cap for stable equal simplified fast-game positions.
+    clock_pressure_own_clock_threshold_ms: 0 # If positive, trigger exact movetime when bot clock is at least this high and the opponent is low.
+    clock_pressure_opponent_clock_threshold_ms: 0 # Opponent clock threshold for the clock-pressure movetime rule.
+    clock_pressure_min_ply: 0          # Minimum ply before the clock-pressure movetime rule can trigger.
+    clock_pressure_movetime_ms: 0      # Exact movetime while the bot is clock-rich and the opponent is low on time.
+
+  blitz_time_management:              # Optional blitz-only override for Lc0-style engines that can over-spend after book exit.
+    enabled: false
+    speeds:
+      - blitz
+    force_movetime_caps: true
+    force_movetime_threshold_ms: 60000 # Use exact movetime once under 60s to avoid late-game clock collapse.
+    hard_movetime_caps: true
+    max_clock_ms: 15000                # Keep high-clock blitz searches bounded; 45s repeatedly left the bot defending low-clock endings.
+    high_clock_threshold_ms: 600000
+    high_clock_ms: 15000
+    low_clock_threshold_ms: 20000
+    low_clock_ms: 3500
+    critical_clock_threshold_ms: 8000
+    critical_clock_ms: 1200
+    emergency_clock_threshold_ms: 3000
+    emergency_clock_ms: 200
+    winning_mate_clock_threshold_ms: 30000
+    winning_mate_clock_ms: 1500
+    winning_score_threshold_cp: 500
+    winning_score_clock_threshold_ms: 30000
+    winning_score_clock_ms: 2500
+    equal_simplified_score_threshold_cp: 25
+    equal_simplified_piece_threshold: 12
+    equal_simplified_clock_threshold_ms: 600000
+    equal_simplified_clock_ms: 5000
+    clock_pressure_own_clock_threshold_ms: 0
+    clock_pressure_opponent_clock_threshold_ms: 0
+    clock_pressure_min_ply: 0
+    clock_pressure_movetime_ms: 0
+
+  rating_control:
+    enabled: false                 # Allow trusted users to change UCI_LimitStrength/UCI_Elo during a game with !rating.
+    admins: []
+    min_elo: 1320
+    max_elo: 3190
 
   draw_or_resign:
+    normal_draw_accept_enabled: false # Let the ordinary engine-equality rule accept incoming draw offers.
     resign_enabled: false          # Whether or not the bot should resign.
     resign_score: -1000            # If the score is less than or equal to this value, the bot resigns (in cp).
     resign_for_egtb_minus_two: true # If true the bot will resign in positions where the online_egtb returns a wdl of -2.
@@ -39,6 +145,21 @@ engine:                            # Engine settings.
     offer_draw_for_egtb_zero: true # If true the bot will offer/accept draw in positions where the online_egtb returns a wdl of 0.
     offer_draw_moves: 10           # How many moves in a row the absolute value of the score has to be below the draw value.
     offer_draw_pieces: 10          # Only if the pieces on board are less than or equal to this value, the bot offers/accepts draw.
+    offer_draw_rating_gap_limit: 0 # If > 0, don't offer/accept normal engine-equality draws when outrating the opponent by at least this many points.
+    offer_draw_min_rating: 0       # If > 0, don't proactively offer normal engine-equality draws to opponents rated below this value.
+    offer_draw_clock_advantage_enabled: false # If true, avoid normal draw offers when the opponent is short on clock and the bot has a large clock edge.
+    offer_draw_clock_advantage_speeds: [bullet, blitz] # Speeds where the clock-advantage draw-offer guard applies.
+    offer_draw_clock_advantage_opponent_ms: 15000 # Opponent clock threshold for declining normal draw offers.
+    offer_draw_clock_advantage_min_ms: 60000 # Minimum bot clock advantage for declining normal draw offers.
+    offer_draw_clock_advantage_accept_min_score_cp: 0 # If > 0, only decline opponent draw offers on clock edge when the bot's latest cp score is at least this value.
+    high_rated_accept_draw_enabled: false # If true, accept draw offers from elite opponents in stable equal simplified positions.
+    high_rated_accept_draw_min_rating: 3000 # Minimum opponent rating for the elite draw-offer rule.
+    high_rated_accept_draw_moves: 2 # How many recent scores must be near equal for the elite draw-offer rule.
+    high_rated_accept_draw_score: 25 # Maximum absolute cp score for the elite draw-offer rule.
+    high_rated_accept_draw_pieces: 32 # Maximum pieces on board for the elite draw-offer rule.
+    high_rated_accept_draw_clock_pressure_enabled: false # If true, use clock pressure when evaluating high-rated draw offers.
+    high_rated_accept_draw_clock_pressure_own_clock_ms: 30000 # Own clock threshold for high-rated draw-offer pressure decisions.
+    high_rated_accept_draw_clock_pressure_opponent_clock_ms: 15000 # Opponent clock threshold for high-rated draw-offer pressure decisions.
 
   online_moves:
     max_out_of_book_moves: 10      # Stop using online opening books after they don't have a move for 'max_out_of_book_moves' positions. Doesn't apply to the online endgame tablebases.
@@ -175,6 +296,8 @@ challenge:                         # Incoming challenges.
 # allow_list:                      # List of users from which challenges are exclusively accepted, all others being declined. If empty, challenges from all users may be accepted.
 #   - user3
 #   - user4
+# always_allow_users:              # Users that bypass normal incoming challenge filters such as min_rating.
+#   - Chesszyh
 # recent_bot_challenge_age: 60     # Maximum age of a bot challenge to be considered recent in seconds
 # max_recent_bot_challenges: 2     # Maximum number of recent challenges that can be accepted from the same bot
 # min_rating: 0                   # Minimum rating of the challenger to accept a challenge.
@@ -199,11 +322,49 @@ greeting:
                                    # "opponent" - every game with a given opponent is written to a file named "{Bot name} games vs. {Opponent name}.pgn"
                                    # "all" - every game is written to a single file named "{Bot name} games.pgn"
 
+resource_monitor:
+  enabled: false                   # Record CPU and memory usage for lichess-bot and child engine processes.
+  directory: "resource_records"    # Directory containing resource_usage.csv.
+  sample_period: 5                 # Seconds between samples.
+  idle_sample_period: 5            # Seconds between samples when no games are active.
+
+arena:
+  enabled: false                   # Set it to 'true' to join configured team Arena tournaments.
+  teams: []                        # Team IDs whose Arena tournaments should be scanned, e.g. ["lichess-bots"].
+  join_teams: false                # Request to join configured teams if the bot is not already a member.
+  team_join_message: ""            # Required by teams that manually review admission requests.
+  team_passwords: {}               # Optional map of team ID to password.
+  arena_passwords: {}              # Optional map of tournament ID to password.
+  max_tournaments: 20              # Maximum tournaments to fetch per team and status.
+  scan_period: 300                 # Seconds between Arena scans.
+  pair_period: 60                  # Seconds between pairMeAsap refreshes for the same Arena.
+  error_period: 600                # Seconds to wait after a failed Arena join attempt.
+  team_check_period: 3600          # Seconds between team membership checks.
+  join_created_before_start: 600   # Join created Arenas only when they start within this many seconds.
+  min_base: 0                      # Minimum Arena initial clock in seconds.
+  max_base: 300                    # Maximum Arena initial clock in seconds.
+  min_increment: 0                 # Minimum Arena increment in seconds.
+  max_increment: 3                 # Maximum Arena increment in seconds.
+  variants:
+    - standard
+  rated_modes:
+    - rated
+    - casual
+  statuses:
+    - started
+  require_bots_allowed: true       # Skip Arenas unless the API says bots are allowed.
+
 matchmaking:
   allow_matchmaking: false         # Set it to 'true' to challenge other bots.
   allow_during_games: false        # Set it to 'true' to create challenges during long games.
   challenge_variant: "random"      # If set to 'random', the bot will choose one variant from the variants enabled in 'challenge.variants'.
   challenge_timeout: 30            # Create a challenge after being idle for 'challenge_timeout' minutes. The minimum is 1 minute.
+  decline_cooldown_minutes: 360    # Wait this many minutes before retrying a bot that declined a challenge.
+  outgoing_challenge_cooldown_minutes: 720  # Wait this many minutes before retrying an opponent that did not answer an outgoing challenge.
+  draw_cooldown_minutes: 0         # Wait this many minutes before retrying a bot after a drawn bullet/blitz game.
+  try_overrides_on_empty_pool: false  # If true, try other matchmaking overrides in weight order before waiting when the selected pool is empty.
+  legacy_unknown_cooldown_max_minutes: 0  # If greater than 0, cap old source-unknown global cooldowns loaded from state to this many minutes.
+  dynamic_nobot_cooldown_max_minutes: 0  # If greater than 0, cap dynamic no-bot global cooldowns to this many minutes.
   challenge_initial_time:          # Initial time in seconds of the challenge (to be chosen at random).
     - 60
     - 180
@@ -215,10 +376,12 @@ matchmaking:
 #    - 2
 # opponent_min_rating: 600         # Opponents rating should be above this value (600 is the minimum rating in lichess).
 # opponent_max_rating: 4000        # Opponents rating should be below this value (4000 is the maximum rating in lichess).
+  preferred_opponent_min_rating: 0 # Prefer opponents at or above this rating when available; fall back otherwise.
   opponent_rating_difference: 300  # The maximum difference in rating between the bot's rating and opponent's rating.
   rating_preference: "none"        # One of "none", "high", "low".
   challenge_mode: "random"         # Set it to the mode in which challenges are sent. Possible options are 'casual', 'rated' and 'random'.
   challenge_filter: none           # If a bot declines a challenge, do not issue a similar challenge to that bot. Possible options are 'none', 'coarse', and 'fine'.
+  state_file: "runtime_state/matchmaking_state.json"  # Persist decline filters and challenge rate-limit cooldowns across restarts.
 # block_list:                      # The list of bots that will not be challenged
 #   - user1
 #   - user2
@@ -228,7 +391,11 @@ matchmaking:
 #  challenge_decliner_file_name:   # If the user wants to permanently stop challenging bots that decline challenges, specify the name of the file to store the bot names. If the path is not absolute, it will be relative to the current directory.
 
 
-# overrides:                       # List of overrides for the matchmaking specifications above. When a challenge is created, either the default specification above or one of the overrides will be randomly chosen.
+# override_weights:                # Optional weights for choosing the default matchmaking config or an override. Missing entries default to weight 1.
+#   default: 3                     # Use "default" for the base matchmaking config above.
+#   bullet_only_horde: 1           # Use override names for entries under overrides.
+
+# overrides:                       # List of overrides for the matchmaking specifications above. Challenges use the default spec or one override, with optional weights above.
 #   bullet_only_horde:             # Name of the override. Can be anything as long as each override has a unique name ("bullet_only_horde" and "easy_chess960" in these examples).
 #     challenge_variant: "horde"   # List of options to override. Only the options mentioned will change when making the challenge. The rest will follow the default matchmaking options above.
 #     challenge_initial_time:

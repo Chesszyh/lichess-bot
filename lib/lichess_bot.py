@@ -3,7 +3,7 @@ import argparse
 import chess
 import chess.pgn
 from chess.variant import find_variant
-from lib import engine_wrapper, model, lichess, matchmaking
+from lib import arena, engine_wrapper, model, lichess, matchmaking, resource_monitor
 import json
 import logging
 import logging.handlers
@@ -24,6 +24,7 @@ import glob
 import platform
 import importlib.metadata
 import contextlib
+import random
 from lib.blocklist import OnlineBlocklist
 from lib.config import load_config, Configuration, log_config
 from lib.conversation import Conversation, ChatLine
@@ -43,6 +44,8 @@ from collections import Counter
 from typing import TypedDict, cast, TypeAlias, NotRequired
 from types import FrameType
 MULTIPROCESSING_LIST_TYPE: TypeAlias = MutableSequence[model.Challenge]
+RESOURCE_ACTIVE_GAMES_TYPE: TypeAlias = MutableSequence[str]
+FINISHED_GAMES_TYPE: TypeAlias = MutableSequence[str]
 POOL_TYPE: TypeAlias = Pool
 
 
@@ -58,6 +61,7 @@ class PlayGameArgsType(TypedDict):
     logging_queue: LOGGING_QUEUE_TYPE
     pgn_queue: PGN_QUEUE_TYPE
     game_id: NotRequired[str]
+    finished_game_ids: FINISHED_GAMES_TYPE
 
 
 class VersioningType(TypedDict):
@@ -282,6 +286,12 @@ def start(li: lichess.Lichess, user_profile: UserProfileType, config: Configurat
                                                  user_profile["username"]))
     pgn_listener.start()
 
+    resource_active_games: RESOURCE_ACTIVE_GAMES_TYPE = manager.list()
+    finished_game_ids: FINISHED_GAMES_TYPE = manager.list()
+    resource_monitor_process = resource_monitor.start_resource_monitor(os.getpid(),
+                                                                       resource_active_games,
+                                                                       config.resource_monitor)
+
     thread_logging_configurer(logging_queue)
 
     try:
@@ -290,6 +300,8 @@ def start(li: lichess.Lichess, user_profile: UserProfileType, config: Configurat
                          config,
                          challenge_queue,
                          control_queue,
+                         resource_active_games,
+                         finished_game_ids,
                          correspondence_queue,
                          logging_queue,
                          pgn_queue,
@@ -305,6 +317,9 @@ def start(li: lichess.Lichess, user_profile: UserProfileType, config: Configurat
         logging_listener.join()
         pgn_listener.terminate()
         pgn_listener.join()
+        if resource_monitor_process:
+            resource_monitor_process.terminate()
+            resource_monitor_process.join()
 
 
 def log_proc_count(change: str, active_games: ActiveGames) -> None:
@@ -324,6 +339,8 @@ def lichess_bot_main(li: lichess.Lichess,
                      config: Configuration,
                      challenge_queue: MULTIPROCESSING_LIST_TYPE,
                      control_queue: CONTROL_QUEUE_TYPE,
+                     resource_active_games: RESOURCE_ACTIVE_GAMES_TYPE,
+                     finished_game_ids: FINISHED_GAMES_TYPE,
                      correspondence_queue: CORRESPONDENCE_QUEUE_TYPE,
                      logging_queue: LOGGING_QUEUE_TYPE,
                      pgn_queue: PGN_QUEUE_TYPE,
@@ -353,16 +370,18 @@ def lichess_bot_main(li: lichess.Lichess,
                                     for game in all_games
                                     if game["speed"] == "correspondence"]
     active_games = ActiveGames(all_games, startup_correspondence_games)
+    resource_active_games[:] = sorted(active_games.game_ids())
     low_time_games: list[GameType] = []
 
     last_check_online_time = Timer(hours(1))
     matchmaker = matchmaking.Matchmaking(li, config, user_profile)
+    arena_manager = arena.ArenaManager(li, config, user_profile)
     matchmaker.show_earliest_challenge_time()
 
     play_game_args = PlayGameArgsType(li=li, control_queue=control_queue, user_profile=user_profile,
                                       config=config, challenge_queue=challenge_queue,
                                       correspondence_queue=correspondence_queue, logging_queue=logging_queue,
-                                      pgn_queue=pgn_queue)
+                                      pgn_queue=pgn_queue, finished_game_ids=finished_game_ids)
 
     recent_bot_challenges: defaultdict[str, list[Timer]] = defaultdict(list)
 
@@ -384,10 +403,17 @@ def lichess_bot_main(li: lichess.Lichess,
                 break
 
             if event["type"] == "local_game_done":
-                active_games.remove_game(event["game"]["id"])
-                matchmaker.game_done()
+                game_id = event["game"]["id"]
+                active_games.remove_game(game_id)
+                if game_id in finished_game_ids:
+                    finished_game_ids.remove(game_id)
+                matchmaker.game_done(event["game"])
                 log_proc_count("Freed", active_games)
                 one_game_completed = True
+            elif event["type"] == "gameFinish":
+                game_id = event["game"]["id"]
+                if active_games.has_active_process(game_id) and game_id not in finished_game_ids:
+                    finished_game_ids.append(game_id)
             elif event["type"] == "challenge":
                 handle_challenge(event,
                                  li,
@@ -399,6 +425,7 @@ def lichess_bot_main(li: lichess.Lichess,
             elif event["type"] == "challengeDeclined":
                 matchmaker.declined_challenge(event, active_games)
             elif event["type"] == "challengeCanceled":
+                matchmaker.cancelled_challenge(event, active_games)
                 active_games.remove_game(event["challenge"]["id"])
                 log_proc_count("Freed", active_games)
             elif event["type"] == "gameStart":
@@ -421,8 +448,10 @@ def lichess_bot_main(li: lichess.Lichess,
                                              active_games,
                                              max_games)
             accept_challenges(li, challenge_queue, active_games, max_games, max_bot_games)
+            arena_manager.tick(active_games.game_ids(), challenge_queue, max_games)
             matchmaker.challenge(active_games, challenge_queue, max_bot_games)
             check_online_status(li, user_profile, last_check_online_time)
+            resource_active_games[:] = sorted(active_games.game_ids())
 
             control_queue.task_done()
 
@@ -674,7 +703,8 @@ def play_game(li: lichess.Lichess,
               challenge_queue: MULTIPROCESSING_LIST_TYPE,
               correspondence_queue: CORRESPONDENCE_QUEUE_TYPE,
               logging_queue: LOGGING_QUEUE_TYPE,
-              pgn_queue: PGN_QUEUE_TYPE) -> None:
+              pgn_queue: PGN_QUEUE_TYPE,
+              finished_game_ids: FINISHED_GAMES_TYPE | tuple[str, ...] = ()) -> None:
     """
     Play a game.
 
@@ -762,7 +792,8 @@ def play_game(li: lichess.Lichess,
                                              is_correspondence,
                                              correspondence_move_time,
                                              engine_cfg,
-                                             fake_think_time(config, board, game))
+                                             fake_think_time(config, board, game),
+                                             finished_game_ids)
                             time.sleep(to_seconds(delay))
                         elif is_game_over(game):
                             tell_user_game_result(game, board)
@@ -909,7 +940,9 @@ def takeback_record_file_name(game_id: str) -> str:
 
 def get_greeting(greeting: str, greeting_cfg: Configuration, keyword_map: defaultdict[str, str]) -> str:
     """Get the greeting to send to the chat."""
-    greeting_text: str = greeting_cfg.lookup(greeting)
+    greeting_text: str | list[str] = greeting_cfg.lookup(greeting)
+    if isinstance(greeting_text, list):
+        greeting_text = random.choice(greeting_text) if greeting_text else ""
     return greeting_text.format_map(keyword_map)
 
 
@@ -1023,7 +1056,12 @@ def final_queue_entries(control_queue: CONTROL_QUEUE_TYPE, correspondence_queue:
     else:
         logger.info(f"--- {game.url()} Game over")
 
-    control_queue.put_nowait({"type": "local_game_done", "game": {"id": game.id}})
+    control_queue.put_nowait({"type": "local_game_done",
+                              "game": {"id": game.id,
+                                       "opponent_name": game.opponent.name,
+                                       "opponent_title": game.opponent.title or "",
+                                       "speed": game.speed or "",
+                                       "result_status": game.state.get("status")}})
     pgn_queue.put_nowait({"game": {"id": game.id,
                                    "pgn": pgn_record,
                                    "complete": is_game_over(game)}})

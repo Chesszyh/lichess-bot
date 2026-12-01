@@ -14,10 +14,10 @@ import random
 import math
 import contextlib
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from lib import model, lichess
 from lib.config import Configuration, change_value_to_list
-from lib.timer import Timer, msec, seconds, msec_str, sec_str, to_seconds
+from lib.timer import Timer, msec, seconds, msec_str, sec_str, to_seconds, to_msec
 from lib.lichess_types import (ReadableType, ChessDBMoveType, LichessEGTBMoveType, OPTIONS_GO_EGTB_TYPE, OPTIONS_TYPE,
                        COMMANDS_TYPE, MOVE, InfoStrDict, InfoDictKeys, InfoDictValue, GO_COMMANDS_TYPE, EGTPATH_TYPE,
                        ENGINE_INPUT_ARGS_TYPE, ENGINE_INPUT_KWARGS_TYPE)
@@ -30,6 +30,7 @@ from types import TracebackType
 logger = logging.getLogger(__name__)
 
 out_of_online_opening_book_moves: Counter[str] = Counter()
+polyglot_book_lockout_until: dict[str, int] = {}
 
 
 def create_engine(engine_config: Configuration, game: model.Game | None = None) -> EngineWrapper:
@@ -43,17 +44,8 @@ def create_engine(engine_config: Configuration, game: model.Game | None = None) 
     :return: An engine. Either UCI, XBoard, or Homemade.
     """
     cfg = engine_config.engine
-    engine_path = os.path.abspath(os.path.join(cfg.dir, cfg.name))
+    commands = engine_commands(cfg)
     engine_type = cfg.protocol
-    commands = []
-    if cfg.interpreter:
-        commands.append(cfg.interpreter)
-        commands.extend(cfg.interpreter_options)
-    commands.append(engine_path)
-    if cfg.engine_options:
-        for k, v in cfg.engine_options.items():
-            commands.append(f"--{k}={v}" if v is not None else f"--{k}")
-
     stderr = subprocess.DEVNULL if cfg.silence_stderr else None
 
     Engine: type[UCIEngine | XBoardEngine | MinimalEngine]
@@ -69,8 +61,24 @@ def create_engine(engine_config: Configuration, game: model.Game | None = None) 
                 f"    Invalid engine type: {engine_type}. Expected xboard, uci, or homemade.")
     options = remove_managed_options(cfg.lookup(f"{engine_type}_options") or Configuration({}))
     logger.debug(f"Starting engine: {commands}")
-    return Engine(commands, options, stderr, cfg.draw_or_resign, game, cfg.debug,
-                  cwd=cfg.working_dir)
+    engine = Engine(commands, options, stderr, cfg.draw_or_resign, game, cfg.debug,
+                    cwd=cfg.working_dir)
+    engine.configure_endgame_engine(cfg.endgame_engine, game, cfg.debug)
+    return engine
+
+
+def engine_commands(cfg: Configuration) -> COMMANDS_TYPE:
+    """Build the command used to start an engine process."""
+    engine_path = os.path.abspath(os.path.join(cfg.dir, cfg.name))
+    commands = []
+    if cfg.interpreter:
+        commands.append(cfg.interpreter)
+        commands.extend(cfg.interpreter_options)
+    commands.append(engine_path)
+    if cfg.engine_options:
+        for k, v in cfg.engine_options.items():
+            commands.append(f"--{k}={v}" if v is not None else f"--{k}")
+    return commands
 
 
 def remove_managed_options(config: Configuration) -> OPTIONS_GO_EGTB_TYPE:
@@ -81,7 +89,15 @@ def remove_managed_options(config: Configuration) -> OPTIONS_GO_EGTB_TYPE:
     return {name: value for (name, value) in config.items() if not is_managed(name)}
 
 
+def move_allows_threefold_claim(board: chess.Board, move: chess.Move) -> bool:
+    """Whether playing move lets the next player claim or force a threefold draw immediately."""
+    next_board = board.copy(stack=True)
+    next_board.push(move)
+    return next_board.is_repetition(3) or next_board.can_claim_threefold_repetition()
+
+
 PONDERPV_CHARACTERS = 6  # The length of ", Pv: ".
+REPETITION_AVOID_MIN_SCORE_CP = -50
 
 
 class EngineWrapper:
@@ -100,6 +116,13 @@ class EngineWrapper:
         self.go_commands = Configuration(cast(GO_COMMANDS_TYPE, options.pop("go_commands", {})) or {})
         self.move_commentary: list[InfoStrDict] = []
         self.comment_start_index = -1
+        self.strength_limit_elo: int | None = None
+        self.endgame_engine: chess.engine.SimpleEngine | None = None
+        self.endgame_engine_max_pieces = 0
+        self.endgame_engine_queenless_max_pieces = 0
+        self.last_search_was_forcing_mate = False
+        self.last_search_score_cp: int | None = None
+        self.pondering_engine: chess.engine.SimpleEngine | FillerEngine | None = None
 
     def configure(self, options: OPTIONS_GO_EGTB_TYPE, game: model.Game | None) -> None:
         """
@@ -115,6 +138,33 @@ class EngineWrapper:
         except Exception:
             self.engine.close()
             raise
+
+    def configure_endgame_engine(self, cfg: Configuration, game: model.Game | None, debug: bool) -> None:
+        """Start an optional secondary UCI engine used only in low-piece endgames."""
+        if not cfg.enabled:
+            return
+
+        commands = engine_commands(cfg)
+        stderr = subprocess.DEVNULL if cfg.silence_stderr else None
+        options = remove_managed_options(cfg.uci_options or Configuration({}))
+        queenless_message = (f" or queenless <= {cfg.queenless_max_pieces} pieces"
+                             if cfg.queenless_max_pieces else "")
+        logger.info(f"Starting endgame engine for <= {cfg.max_pieces} pieces{queenless_message}: {commands}")
+        self.endgame_engine = chess.engine.SimpleEngine.popen_uci(commands,
+                                                                  timeout=60.,
+                                                                  debug=debug,
+                                                                  setpgrp=True,
+                                                                  stderr=stderr,
+                                                                  cwd=cfg.working_dir)
+        try:
+            extra_options = {} if game is None else game_specific_options(game)
+            self.endgame_engine.configure(cast(OPTIONS_TYPE, options | extra_options))
+        except Exception:
+            self.endgame_engine.close()
+            self.endgame_engine = None
+            raise
+        self.endgame_engine_max_pieces = cfg.max_pieces
+        self.endgame_engine_queenless_max_pieces = cfg.queenless_max_pieces
 
     def __enter__(self) -> Self:
         """Enter context so engine communication will be properly shutdown."""
@@ -140,7 +190,8 @@ class EngineWrapper:
                   is_correspondence: bool,
                   correspondence_move_time: datetime.timedelta,
                   engine_cfg: Configuration,
-                  min_time: datetime.timedelta) -> None:
+                  min_time: datetime.timedelta,
+                  finished_game_ids: Collection[str] = frozenset()) -> None:
         """
         Play a move.
 
@@ -162,30 +213,37 @@ class EngineWrapper:
         lichess_bot_tbs = engine_cfg.lichess_bot_tbs
 
         best_move: MOVE
+        draw_offered = check_for_draw_offer(game)
         best_move = get_book_move(board, game, polyglot_cfg)
 
         if best_move.move is None:
             best_move = get_egtb_move(board,
                                       game,
                                       lichess_bot_tbs,
-                                      draw_or_resign_cfg)
+                                      draw_or_resign_cfg,
+                                      draw_offered)
 
         if not isinstance(best_move, list) and best_move.move is None:
             best_move = get_online_move(li,
                                         board,
                                         game,
                                         online_moves_cfg,
-                                        draw_or_resign_cfg)
+                                        draw_or_resign_cfg,
+                                        draw_offered)
 
         if isinstance(best_move, list) or best_move.move is None:
-            draw_offered = check_for_draw_offer(game)
-
             time_limit, can_ponder = move_time(board, game, can_ponder,
                                                setup_timer, move_overhead,
                                                is_correspondence, correspondence_move_time)
+            time_limit = apply_bullet_time_management(board, game, time_limit, engine_cfg,
+                                                      fast_win=self.last_search_was_forcing_mate,
+                                                      last_score_cp=self.last_search_score_cp)
 
             try:
-                best_move = self.search(board, time_limit, can_ponder, draw_offered, best_move)
+                if type(self).search is EngineWrapper.search:
+                    best_move = self.search(board, time_limit, can_ponder, draw_offered, best_move, game, engine_cfg)
+                else:
+                    best_move = self.search(board, time_limit, can_ponder, draw_offered, best_move)
             except chess.engine.EngineError as error:
                 BadMove = (chess.IllegalMoveError, chess.InvalidMoveError)
                 if not any(isinstance(e, BadMove) for e in error.args):
@@ -201,12 +259,27 @@ class EngineWrapper:
         if elapsed < min_time:
             time.sleep(to_seconds(min_time - elapsed))
 
+        self.submit_move(best_move, board, game, li, finished_game_ids, draw_offered)
+
+    def submit_move(self, best_move: chess.engine.PlayResult, board: chess.Board, game: model.Game, li: lichess.Lichess,
+                    finished_game_ids: Collection[str] = frozenset(), incoming_draw_offered: bool | None = None) -> None:
+        """Submit an engine result to Lichess if the game is still active."""
+        if game.state.get("status") != "started":
+            logger.info(f"Skipping move submission because game {game.id} already finished.")
+            return
+        if game.id in finished_game_ids:
+            logger.info(f"Skipping move submission because control stream already finished game {game.id}.")
+            return
+        if board.is_repetition(3):
+            logger.info(f"Skipping move submission because game {game.id} is already a threefold repetition.")
+            return
+
         self.add_comment(best_move, board)
         self.print_stats()
         if best_move.resigned and len(board.move_stack) >= 2:
             li.resign(game.id)
         else:
-            li.make_move(game.id, best_move)
+            submit_move_or_accept_draw(li, game, best_move, incoming_draw_offered)
 
     def add_go_commands(self, time_limit: chess.engine.Limit) -> chess.engine.Limit:
         """Add extra commands to send to the engine. For example, to search for 1000 nodes or up to depth 10."""
@@ -219,23 +292,111 @@ class EngineWrapper:
         time_limit.nodes = self.go_commands.nodes
         return time_limit
 
-    def offer_draw_or_resign(self, result: chess.engine.PlayResult, board: chess.Board) -> chess.engine.PlayResult:
+    def offer_draw_or_resign(self,
+                             result: chess.engine.PlayResult,
+                             board: chess.Board,
+                             draw_offered: bool = False,
+                             game: model.Game | None = None) -> chess.engine.PlayResult:
         """Offer draw or resign depending on the score of the engine."""
         def actual(score: chess.engine.PovScore) -> int:
             return score.relative.score(mate_score=40000)
+
+        def recent_scores_near_draw(score_count: int, score_range: int) -> bool:
+            scores = self.scores[-score_count:]
+
+            def score_near_draw(score: chess.engine.PovScore) -> bool:
+                return abs(actual(score)) <= score_range
+            return len(scores) == len(list(filter(score_near_draw, scores)))
+
+        def clock_pressure_enabled() -> bool:
+            return bool(self.draw_or_resign.lookup("high_rated_accept_draw_clock_pressure_enabled"))
+
+        def remaining_clocks() -> tuple[int, int] | None:
+            if not game:
+                return None
+            if board.turn == chess.WHITE:
+                return int(game.state.get("wtime", 0)), int(game.state.get("btime", 0))
+            return int(game.state.get("btime", 0)), int(game.state.get("wtime", 0))
+
+        def clock_pressure_thresholds() -> tuple[int, int]:
+            own_threshold = int(self.draw_or_resign.lookup("high_rated_accept_draw_clock_pressure_own_clock_ms") or 0)
+            opponent_threshold = int(
+                self.draw_or_resign.lookup("high_rated_accept_draw_clock_pressure_opponent_clock_ms") or 0,
+            )
+            return own_threshold, opponent_threshold
+
+        def opponent_in_clock_pressure() -> bool:
+            clocks = remaining_clocks()
+            if not clocks or not clock_pressure_enabled():
+                return False
+            own_clock, opponent_clock = clocks
+            own_threshold, opponent_threshold = clock_pressure_thresholds()
+            return own_clock >= own_threshold and opponent_clock <= opponent_threshold
+
+        def bot_in_clock_pressure() -> bool:
+            clocks = remaining_clocks()
+            if not clocks or not clock_pressure_enabled():
+                return False
+            own_clock, opponent_clock = clocks
+            own_threshold, opponent_threshold = clock_pressure_thresholds()
+            return own_clock <= own_threshold and opponent_clock > opponent_threshold
+
+        def higher_rated_bot_clock_pressure_draw(opponent_rating: int) -> bool:
+            own_rating = game.me.rating if game else None
+            return bool(game
+                        and game.mode == "rated"
+                        and game.speed in ["bullet", "blitz"]
+                        and game.opponent.is_bot
+                        and own_rating is not None
+                        and opponent_rating > own_rating
+                        and bot_in_clock_pressure())
 
         can_offer_draw = self.draw_or_resign.offer_draw_enabled
         draw_offer_moves = self.draw_or_resign.offer_draw_moves
         draw_score_range: int = self.draw_or_resign.offer_draw_score
         draw_max_piece_count = self.draw_or_resign.offer_draw_pieces
+        draw_rating_gap_limit: int = self.draw_or_resign.lookup("offer_draw_rating_gap_limit") or 0
+        draw_min_rating: int = self.draw_or_resign.lookup("offer_draw_min_rating") or 0
+        opponent_rating = (game.opponent.rating or 0) if game else 0
+        rating_gap = (game.me.rating or 0) - (game.opponent.rating or 0) if game else 0
+        rating_gap_allows_normal_draw = draw_rating_gap_limit <= 0 or rating_gap < draw_rating_gap_limit
+        min_rating_allows_normal_offer = draw_offered or draw_min_rating <= 0 or opponent_rating >= draw_min_rating
+        current_score_cp = actual(self.scores[-1]) if self.scores else None
+        clock_allows_normal_draw = normal_draw_clock_allows_offer(self.draw_or_resign,
+                                                                 game,
+                                                                 draw_offered,
+                                                                 current_score_cp)
         pieces_on_board = chess.popcount(board.occupied)
         enough_pieces_captured = pieces_on_board <= draw_max_piece_count
-        if can_offer_draw and len(self.scores) >= draw_offer_moves and enough_pieces_captured:
-            scores = self.scores[-draw_offer_moves:]
+        lower_rated_bot = bool(game
+                               and game.opponent.is_bot
+                               and game.me.rating is not None
+                               and game.opponent.rating is not None
+                               and game.opponent.rating < game.me.rating)
+        if (can_offer_draw
+                and (not draw_offered or self.draw_or_resign.lookup("normal_draw_accept_enabled"))
+                and (not lower_rated_bot or draw_rating_gap_limit > 0)
+                and rating_gap_allows_normal_draw
+                and min_rating_allows_normal_offer
+                and clock_allows_normal_draw
+                and len(self.scores) >= draw_offer_moves
+                and enough_pieces_captured
+                and recent_scores_near_draw(draw_offer_moves, draw_score_range)):
+            result.draw_offered = True
 
-            def score_near_draw(score: chess.engine.PovScore) -> bool:
-                return abs(actual(score)) <= draw_score_range
-            if len(scores) == len(list(filter(score_near_draw, scores))):
+        accept_elite_draw = self.draw_or_resign.lookup("high_rated_accept_draw_enabled")
+        if draw_offered and accept_elite_draw and game:
+            elite_min_rating: int = self.draw_or_resign.high_rated_accept_draw_min_rating
+            elite_draw_moves: int = self.draw_or_resign.high_rated_accept_draw_moves
+            elite_score_range: int = self.draw_or_resign.high_rated_accept_draw_score
+            elite_piece_count: int = self.draw_or_resign.high_rated_accept_draw_pieces
+            accept_by_rating = (opponent_rating >= elite_min_rating
+                                or higher_rated_bot_clock_pressure_draw(opponent_rating))
+            if (accept_by_rating
+                    and pieces_on_board <= elite_piece_count
+                    and len(self.scores) >= elite_draw_moves
+                    and not opponent_in_clock_pressure()
+                    and recent_scores_near_draw(elite_draw_moves, elite_score_range)):
                 result.draw_offered = True
 
         resign_enabled = self.draw_or_resign.resign_enabled
@@ -250,8 +411,73 @@ class EngineWrapper:
                 result.resigned = True
         return result
 
-    def search(self, board: chess.Board, time_limit: chess.engine.Limit, ponder: bool, draw_offered: bool,
-               root_moves: MOVE) -> chess.engine.PlayResult:
+    def set_strength_limit(self, elo: int) -> None:
+        """Limit UCI engine strength at runtime."""
+        self.engine.configure({"UCI_LimitStrength": True, "UCI_Elo": elo})
+        if self.endgame_engine:
+            self.endgame_engine.configure({"UCI_LimitStrength": True, "UCI_Elo": elo})
+        self.strength_limit_elo = elo
+
+    def clear_strength_limit(self) -> None:
+        """Restore full UCI engine strength at runtime."""
+        self.engine.configure({"UCI_LimitStrength": False})
+        if self.endgame_engine:
+            self.endgame_engine.configure({"UCI_LimitStrength": False})
+        self.strength_limit_elo = None
+
+    def engine_for_position(self, board: chess.Board) -> chess.engine.SimpleEngine | FillerEngine:
+        """Return the engine that should search the current position."""
+        if self.endgame_engine:
+            piece_count = chess.popcount(board.occupied)
+            queenless = not (board.queens & board.occupied)
+            if (piece_count <= self.endgame_engine_max_pieces
+                    or (self.endgame_engine_queenless_max_pieces
+                        and queenless
+                        and piece_count <= self.endgame_engine_queenless_max_pieces)):
+                return self.endgame_engine
+        return self.engine
+
+    def stop_inactive_ponder(self, active_engine: chess.engine.SimpleEngine | FillerEngine) -> None:
+        """Stop any previous ponder search that belongs to a different engine."""
+        if self.pondering_engine and self.pondering_engine is not active_engine:
+            cast(Any, self.pondering_engine).ping()
+            self.pondering_engine = None
+
+    def should_avoid_repetition_draw(self, game: model.Game | None) -> bool:
+        """Whether the next search should reject immediate repetition-draw roots."""
+        if not game or game.mode != "rated" or game.speed not in ("bullet", "blitz"):
+            return False
+
+        bot_rating = game.me.rating
+        opponent_rating = game.opponent.rating
+        if bot_rating is None or opponent_rating is None or opponent_rating > bot_rating:
+            return False
+
+        return self.last_search_score_cp is not None and self.last_search_score_cp >= REPETITION_AVOID_MIN_SCORE_CP
+
+    def root_moves_avoiding_repetition_draw(self, board: chess.Board, root_moves: MOVE,
+                                            game: model.Game | None) -> MOVE:
+        """Filter roots that let a lower-rated opponent claim or force an immediate repetition draw."""
+        if not self.should_avoid_repetition_draw(game):
+            return root_moves
+
+        candidate_moves = root_moves if isinstance(root_moves, list) else list(board.legal_moves)
+        safe_moves = [move for move in candidate_moves if not move_allows_threefold_claim(board, move)]
+        if not safe_moves or len(safe_moves) == len(candidate_moves):
+            return root_moves
+
+        game_id = game.id if game else "?"
+        logger.info(f"Avoiding {len(candidate_moves) - len(safe_moves)} repetition-draw root move(s) in game {game_id}")
+        return safe_moves
+
+    def search(self,
+               board: chess.Board,
+               time_limit: chess.engine.Limit,
+               ponder: bool,
+               draw_offered: bool,
+               root_moves: MOVE,
+               game: model.Game | None = None,
+               engine_cfg: Configuration | None = None) -> chess.engine.PlayResult:
         """
         Tell the engine to search.
 
@@ -260,19 +486,152 @@ class EngineWrapper:
         :param ponder: Whether the engine can ponder.
         :param draw_offered: Whether the bot was offered a draw.
         :param root_moves: If it is a list, the engine will only play a move that is in `root_moves`.
+        :param game: The game that the bot is playing.
+        :param engine_cfg: The engine configuration.
         :return: The move to play.
         """
         time_limit = self.add_go_commands(time_limit)
-        result = self.engine.play(board,
-                                  time_limit,
-                                  info=chess.engine.INFO_ALL,
-                                  ponder=ponder,
-                                  draw_offered=draw_offered,
-                                  root_moves=root_moves if isinstance(root_moves, list) else None)
+        exact_movetime = (time_limit.time is not None
+                          and time_limit.white_clock is None
+                          and time_limit.black_clock is None)
+        if game and game.speed in ("bullet", "blitz") and exact_movetime and ponder:
+            logger.info(f"Disabling ponder for exact movetime-limited {game.speed} search in game {game.id}")
+            ponder = False
+        active_engine = self.engine_for_position(board)
+        self.stop_inactive_ponder(active_engine)
+        if engine_cfg and engine_cfg.lookup("repetition_guard_use_previous_score"):
+            root_moves = self.root_moves_avoiding_repetition_draw(board, root_moves, game)
+        search_root_moves = root_moves if isinstance(root_moves, list) else None
+        repetition_guard = engine_cfg.lookup("repetition_guard") if engine_cfg else None
+        result = active_engine.play(board,
+                                    time_limit,
+                                    info=chess.engine.INFO_ALL,
+                                    ponder=ponder,
+                                    draw_offered=draw_offered,
+                                    root_moves=search_root_moves)
+        if game and engine_cfg:
+            result = self.extend_shallow_search(active_engine, board, game, result, draw_offered,
+                                                search_root_moves, engine_cfg)
+        if search_root_moves and not result.resigned and result.move not in search_root_moves:
+            replacement = search_root_moves[0]
+            logger.warning(f"Engine returned {result.move} outside root moves; using {replacement} instead.")
+            result.move = replacement
+        guard_root_moves = repetition_guard_root_moves(board, game, search_root_moves, repetition_guard)
+        if guard_root_moves and result.move not in guard_root_moves:
+            guarded = active_engine.play(board,
+                                         time_limit,
+                                         info=chess.engine.INFO_ALL,
+                                         ponder=ponder,
+                                         draw_offered=draw_offered,
+                                         root_moves=guard_root_moves)
+            if game and engine_cfg:
+                guarded = self.extend_shallow_search(active_engine, board, game, guarded, draw_offered,
+                                                     guard_root_moves, engine_cfg)
+            if not guarded.resigned and guarded.move not in guard_root_moves:
+                replacement = guard_root_moves[0]
+                logger.warning(f"Engine returned {guarded.move} outside repetition guard root moves; "
+                               f"using {replacement} instead.")
+                guarded.move = replacement
+            if should_use_repetition_guard_result(result, guarded, repetition_guard):
+                result = guarded
+        if ponder and result.ponder:
+            self.pondering_engine = active_engine
+        elif self.pondering_engine is active_engine:
+            self.pondering_engine = None
+        self.record_search_result(result, board)
+        return self.offer_draw_or_resign(result, board, draw_offered, game)
+
+    def extend_shallow_search(self,
+                              active_engine: chess.engine.SimpleEngine | FillerEngine,
+                              board: chess.Board,
+                              game: model.Game,
+                              result: chess.engine.PlayResult,
+                              draw_offered: bool,
+                              root_moves: list[chess.Move] | None,
+                              engine_cfg: Configuration) -> chess.engine.PlayResult:
+        """Run one short follow-up search if the clock is safe and the first search was too shallow."""
+        shallow_search_guard = engine_cfg.lookup("shallow_search_guard")
+        if not self.should_extend_shallow_search(board, game, result, shallow_search_guard):
+            return result
+
+        extra_movetime = msec(shallow_search_guard.extra_movetime_ms)
+        logger.info(f"Extending shallow search at depth {result.info.get('depth')} "
+                    f"for {msec_str(extra_movetime)} in game {game.id}")
+        follow_up = active_engine.play(board,
+                                       chess.engine.Limit(time=to_seconds(extra_movetime),
+                                                          clock_id="shallow search guard"),
+                                       info=chess.engine.INFO_ALL,
+                                       ponder=False,
+                                       draw_offered=draw_offered,
+                                       root_moves=root_moves)
+        original_depth = result.info.get("depth") or 0
+        follow_up_depth = follow_up.info.get("depth") or 0
+        if follow_up_depth > original_depth:
+            return follow_up
+
+        logger.info(f"Keeping original depth {original_depth} over shallow follow-up depth {follow_up_depth} "
+                    f"for game {game.id}")
+        return result
+
+    def should_extend_shallow_search(self,
+                                     board: chess.Board,
+                                     game: model.Game,
+                                     result: chess.engine.PlayResult,
+                                     shallow_search_guard: Configuration | None) -> bool:
+        """Whether a search result is shallow enough to justify one short follow-up search."""
+        if not shallow_search_guard or not shallow_search_guard.enabled:
+            return False
+
+        if game.speed not in shallow_search_guard.speeds:
+            return False
+
+        if len(board.move_stack) < shallow_search_guard.min_ply:
+            return False
+
+        depth = result.info.get("depth") if result.info else None
+        min_depth = self.shallow_search_guard_min_depth(game, shallow_search_guard)
+        if not isinstance(depth, int) or depth >= min_depth:
+            return False
+
+        if to_msec(game.my_remaining_time()) < shallow_search_guard.min_clock_ms:
+            return False
+
+        return result.move is not None
+
+    def shallow_search_guard_min_depth(self, game: model.Game, shallow_search_guard: Configuration) -> int:
+        """Get the effective shallow-search depth threshold for this opponent."""
+        configured_min_depth = shallow_search_guard.lookup("min_depth")
+        min_depth = configured_min_depth if isinstance(configured_min_depth, int) else 0
+        high_rated_bot_min_depth = shallow_search_guard.lookup("high_rated_bot_min_depth")
+        if (self.is_high_rated_bot_shallow_search(game, shallow_search_guard)
+                and isinstance(high_rated_bot_min_depth, int)):
+            return max(min_depth, high_rated_bot_min_depth)
+
+        return min_depth
+
+    def is_high_rated_bot_shallow_search(self, game: model.Game, shallow_search_guard: Configuration) -> bool:
+        """Whether this search is against a higher-rated BOT opponent worth extra depth."""
+        high_rated_bot_min_rating = shallow_search_guard.lookup("high_rated_bot_min_rating")
+        own_rating = game.me.rating
+        opponent_rating = game.opponent.rating
+        return (game.mode == "rated"
+                and game.opponent.is_bot
+                and isinstance(own_rating, int)
+                and isinstance(opponent_rating, int)
+                and isinstance(high_rated_bot_min_rating, int)
+                and opponent_rating > own_rating
+                and opponent_rating >= high_rated_bot_min_rating)
+
+    def record_search_result(self, result: chess.engine.PlayResult, board: chess.Board) -> None:
+        """Record final search score for draw/resign decisions."""
         # Use null_score to have no effect on draw/resign decisions
         null_score = chess.engine.PovScore(chess.engine.Mate(1), board.turn)
-        self.scores.append(result.info.get("score", null_score))
-        return self.offer_draw_or_resign(result, board)
+        engine_score = result.info.get("score")
+        score = engine_score or null_score
+        self.scores.append(score)
+        mate = engine_score.relative.mate() if engine_score else None
+        self.last_search_was_forcing_mate = mate is not None and mate > 0
+        self.last_search_score_cp = engine_score.relative.score(mate_score=40000) if engine_score else None
 
     def comment_index(self, move_stack_index: int) -> int:
         """
@@ -475,6 +834,8 @@ class EngineWrapper:
 
     def quit(self) -> None:
         """Tell the engine to shut down."""
+        if self.endgame_engine:
+            self.endgame_engine.quit()
         self.engine.quit()
 
 
@@ -564,7 +925,8 @@ class MinimalEngine(EngineWrapper):
         return "?"
 
     def search(self, board: chess.Board, time_limit: chess.engine.Limit, ponder: bool, draw_offered: bool,
-               root_moves: MOVE) -> chess.engine.PlayResult:
+               root_moves: MOVE, game: model.Game | None = None,
+               engine_cfg: Configuration | None = None) -> chess.engine.PlayResult:
         """
         Choose a move.
 
@@ -733,19 +1095,382 @@ def game_clock_time(board: chess.Board,
                               clock_id="real time")
 
 
+def repetition_guard_root_moves(board: chess.Board,
+                                game: model.Game | None,
+                                root_moves: list[chess.Move] | None,
+                                repetition_guard: Configuration | None) -> list[chess.Move] | None:
+    """Filter moves that would immediately trigger a threefold draw when alternatives exist."""
+    if not repetition_guard or not repetition_guard.enabled or not game:
+        return root_moves
+
+    speeds = repetition_guard.lookup("speeds") or ["bullet", "blitz"]
+    if game.speed not in speeds:
+        return root_moves
+
+    min_rating_gap = repetition_guard.lookup("min_rating_gap") or 0
+    rating_gap = (game.me.rating or 0) - (game.opponent.rating or 0)
+    if rating_gap < min_rating_gap and not repetition_guard_clock_override_applies(repetition_guard, game):
+        return root_moves
+
+    candidates = root_moves or list(board.legal_moves)
+    avoid_opponent_claim = bool(repetition_guard.lookup("avoid_opponent_immediate_claim"))
+    safe_moves: list[chess.Move] = []
+    repeated_moves: list[chess.Move] = []
+    opponent_claim_moves: list[chess.Move] = []
+    for move in candidates:
+        candidate = board.copy(stack=True)
+        candidate.push(move)
+        if candidate.is_repetition(3):
+            repeated_moves.append(move)
+        elif avoid_opponent_claim and opponent_can_trigger_threefold(candidate):
+            opponent_claim_moves.append(move)
+        else:
+            safe_moves.append(move)
+
+    unsafe_moves = repeated_moves + opponent_claim_moves
+    if not unsafe_moves or not safe_moves:
+        return root_moves
+
+    if repeated_moves:
+        logger.info(f"Filtering immediate threefold repetition moves: {', '.join(map(str, repeated_moves))}")
+    if opponent_claim_moves:
+        logger.info("Filtering moves that allow opponent immediate threefold claim: "
+                    f"{', '.join(map(str, opponent_claim_moves))}")
+    return safe_moves
+
+
+def opponent_can_trigger_threefold(board_after_move: chess.Board) -> bool:
+    """Whether the opponent can immediately claim a threefold repetition after this move."""
+    for reply in board_after_move.legal_moves:
+        candidate = board_after_move.copy(stack=True)
+        candidate.push(reply)
+        if candidate.is_repetition(3):
+            return True
+
+    return False
+
+
+def repetition_guard_clock_override_applies(repetition_guard: Configuration, game: model.Game) -> bool:
+    """Whether a large live clock edge should override the repetition rating gate."""
+    if not repetition_guard.lookup("clock_advantage_override_enabled"):
+        return False
+
+    speeds = repetition_guard.lookup("clock_advantage_override_speeds") or ["bullet", "blitz"]
+    if game.speed not in speeds:
+        return False
+
+    white_time = game.state.get("wtime")
+    black_time = game.state.get("btime")
+    if white_time is None or black_time is None:
+        return False
+
+    opponent_threshold = int(repetition_guard.lookup("clock_advantage_override_opponent_ms") or 0)
+    min_advantage = int(repetition_guard.lookup("clock_advantage_override_min_ms") or 0)
+    if opponent_threshold <= 0 or min_advantage <= 0:
+        return False
+
+    my_time = int(white_time if game.is_white else black_time)
+    opponent_time = int(black_time if game.is_white else white_time)
+    if opponent_time <= opponent_threshold and my_time - opponent_time >= min_advantage:
+        logger.info("Allowing repetition guard despite rating gap because opponent has "
+                    f"{msec_str(msec(opponent_time))} and bot has {msec_str(msec(my_time))}.")
+        return True
+
+    return False
+
+
+def move_triggers_threefold(board: chess.Board, move: chess.Move | None) -> bool:
+    """Whether playing move immediately creates a threefold repetition claim."""
+    if move is None:
+        return False
+
+    candidate = board.copy(stack=True)
+    candidate.push(move)
+    return candidate.is_repetition(3)
+
+
+def play_result_score_cp(result: chess.engine.PlayResult) -> int | None:
+    """Return a centipawn score from a play result when available."""
+    score = result.info.get("score")
+    if not isinstance(score, chess.engine.PovScore):
+        return None
+    return score.relative.score(mate_score=40000)
+
+
+def should_use_repetition_guard_result(original: chess.engine.PlayResult,
+                                       guarded: chess.engine.PlayResult,
+                                       repetition_guard: Configuration | None) -> bool:
+    """Avoid immediate repetitions only when the non-repeating move does not lose too much score."""
+    original_score = play_result_score_cp(original)
+    guarded_score = play_result_score_cp(guarded)
+    if original_score is None or guarded_score is None:
+        return True
+
+    max_score_loss = 200
+    if repetition_guard:
+        max_score_loss = repetition_guard.lookup("max_score_loss_cp") or max_score_loss
+
+    score_loss = original_score - guarded_score
+    if score_loss <= max_score_loss:
+        return True
+
+    logger.info(f"Keeping immediate repetition because the best non-repeating move loses {score_loss} cp.")
+    return False
+
+
+def apply_bullet_time_management(board: chess.Board, game: model.Game, time_limit: chess.engine.Limit,
+                                 engine_cfg: Configuration, fast_win: bool = False,
+                                 last_score_cp: int | None = None) -> chess.engine.Limit:
+    """Use a lower reported clock in fast games so Stockfish does not spend long chunks of time."""
+    bullet_time_management = None
+    if game.speed == "blitz":
+        blitz_tm = engine_cfg.lookup("blitz_time_management")
+        if blitz_tm and blitz_tm.enabled:
+            bullet_time_management = blitz_tm
+
+    if bullet_time_management is None:
+        bullet_time_management = engine_cfg.lookup("bullet_time_management")
+        if not bullet_time_management or not bullet_time_management.enabled:
+            return time_limit
+
+        configured_speeds = bullet_time_management.lookup("speeds") or ["bullet"]
+        if game.speed not in configured_speeds:
+            return time_limit
+
+    side = wbtime(board)
+    clock = time_limit.white_clock if side == "wtime" else time_limit.black_clock
+    opponent_clock = time_limit.black_clock if side == "wtime" else time_limit.white_clock
+    if clock is None:
+        return time_limit
+
+    clock_ms = round(clock * 1000)
+    opponent_clock_ms = round(opponent_clock * 1000) if opponent_clock is not None else None
+    if game.speed != "bullet" and clock_ms > bullet_time_management.high_clock_threshold_ms:
+        return time_limit
+
+    clock_cap_ms = bullet_time_management.max_clock_ms
+    if clock_ms <= bullet_time_management.emergency_clock_threshold_ms:
+        clock_cap_ms = bullet_time_management.emergency_clock_ms
+    elif clock_ms <= bullet_time_management.critical_clock_threshold_ms:
+        clock_cap_ms = bullet_time_management.critical_clock_ms
+    elif clock_ms <= bullet_time_management.low_clock_threshold_ms:
+        clock_cap_ms = bullet_time_management.low_clock_ms
+    elif clock_ms <= bullet_time_management.high_clock_threshold_ms:
+        clock_cap_ms = bullet_time_management.high_clock_ms
+    winning_mate_clock_threshold_ms = bullet_time_management.lookup("winning_mate_clock_threshold_ms")
+    winning_mate_clock_ms = bullet_time_management.lookup("winning_mate_clock_ms")
+    if (fast_win
+            and winning_mate_clock_threshold_ms is not None
+            and winning_mate_clock_ms is not None
+            and clock_ms <= winning_mate_clock_threshold_ms):
+        clock_cap_ms = min(clock_cap_ms, winning_mate_clock_ms)
+    winning_score_threshold_cp = bullet_time_management.lookup("winning_score_threshold_cp")
+    winning_score_clock_threshold_ms = bullet_time_management.lookup("winning_score_clock_threshold_ms")
+    winning_score_clock_ms = bullet_time_management.lookup("winning_score_clock_ms")
+    if (last_score_cp is not None
+            and winning_score_threshold_cp is not None
+            and winning_score_clock_threshold_ms is not None
+            and winning_score_clock_ms is not None
+            and last_score_cp >= winning_score_threshold_cp
+            and clock_ms <= winning_score_clock_threshold_ms):
+        clock_cap_ms = min(clock_cap_ms, winning_score_clock_ms)
+    equal_simplified_score_threshold_cp = bullet_time_management.lookup("equal_simplified_score_threshold_cp")
+    equal_simplified_piece_threshold = bullet_time_management.lookup("equal_simplified_piece_threshold")
+    equal_simplified_clock_threshold_ms = bullet_time_management.lookup("equal_simplified_clock_threshold_ms")
+    equal_simplified_clock_ms = bullet_time_management.lookup("equal_simplified_clock_ms")
+    if (last_score_cp is not None
+            and equal_simplified_score_threshold_cp is not None
+            and equal_simplified_piece_threshold is not None
+            and equal_simplified_clock_threshold_ms is not None
+            and equal_simplified_clock_ms is not None
+            and abs(last_score_cp) <= equal_simplified_score_threshold_cp
+            and chess.popcount(board.occupied) <= equal_simplified_piece_threshold
+            and clock_ms <= equal_simplified_clock_threshold_ms):
+        clock_cap_ms = min(clock_cap_ms, equal_simplified_clock_ms)
+
+    clock_pressure_movetime: datetime.timedelta | None = None
+    clock_pressure_own_clock_threshold_ms = bullet_time_management.lookup("clock_pressure_own_clock_threshold_ms") or 0
+    clock_pressure_opponent_clock_threshold_ms = (
+        bullet_time_management.lookup("clock_pressure_opponent_clock_threshold_ms") or 0
+    )
+    clock_pressure_min_ply = bullet_time_management.lookup("clock_pressure_min_ply") or 0
+    clock_pressure_movetime_ms = bullet_time_management.lookup("clock_pressure_movetime_ms") or 0
+    if (opponent_clock_ms is not None
+            and clock_pressure_movetime_ms > 0
+            and clock_ms >= clock_pressure_own_clock_threshold_ms
+            and opponent_clock_ms <= clock_pressure_opponent_clock_threshold_ms
+            and len(board.move_stack) >= clock_pressure_min_ply):
+        clock_pressure_movetime = max(msec(1), min(msec(clock_ms), msec(clock_pressure_movetime_ms)))
+
+    capped_clock = max(msec(1), min(msec(clock_ms), msec(clock_cap_ms)))
+    if side == "wtime":
+        time_limit.white_clock = to_seconds(capped_clock)
+    else:
+        time_limit.black_clock = to_seconds(capped_clock)
+
+    if clock_pressure_movetime is not None:
+        time_limit.time = to_seconds(clock_pressure_movetime)
+        time_limit.white_clock = None
+        time_limit.black_clock = None
+        time_limit.white_inc = None
+        time_limit.black_inc = None
+        logger.info(f"Using exact clock-pressure movetime of {msec_str(clock_pressure_movetime)} for game {game.id} "
+                    f"with {side} {clock_ms} ms and opponent {opponent_clock_ms} ms")
+        return time_limit
+
+    if to_msec(capped_clock) < clock_ms:
+        logger.info(f"Capping {game.speed} {side} from {clock_ms} ms to {msec_str(capped_clock)} ms for game {game.id}")
+        force_movetime_threshold_ms = bullet_time_management.lookup("force_movetime_threshold_ms")
+        force_movetime = bullet_time_management.lookup("force_movetime_caps")
+        if force_movetime and (force_movetime_threshold_ms is None or clock_ms <= force_movetime_threshold_ms):
+            time_limit.time = to_seconds(capped_clock)
+            time_limit.white_clock = None
+            time_limit.black_clock = None
+            time_limit.white_inc = None
+            time_limit.black_inc = None
+            logger.info(f"Using exact movetime cap of {msec_str(capped_clock)} for game {game.id}")
+        elif bullet_time_management.lookup("hard_movetime_caps"):
+            time_limit.time = to_seconds(capped_clock)
+            logger.info(f"Using hard movetime watchdog of {msec_str(capped_clock)} for game {game.id}")
+    return time_limit
+
+
 def check_for_draw_offer(game: model.Game) -> bool:
     """Check if the bot was offered a draw."""
     return bool(game.state.get(f"{game.opponent_color[0]}draw"))
+
+
+def submit_move_or_accept_draw(li: lichess.Lichess,
+                               game: model.Game,
+                               best_move: chess.engine.PlayResult,
+                               incoming_draw_offered: bool | None = None) -> None:
+    """Submit a move or answer an incoming draw offer."""
+    if incoming_draw_offered is None:
+        incoming_draw_offered = check_for_draw_offer(game)
+
+    if best_move.draw_offered and incoming_draw_offered:
+        li.accept_draw(game.id, True)
+    else:
+        li.make_move(game.id, best_move)
+
+
+def normal_draw_clock_allows_offer(draw_or_resign_cfg: Configuration,
+                                   game: model.Game | None,
+                                   draw_offered: bool,
+                                   current_score_cp: int | None = None) -> bool:
+    """Whether the normal draw rule should accept/offer given the live clock edge."""
+    if not game or not draw_or_resign_cfg.lookup("offer_draw_clock_advantage_enabled"):
+        return True
+
+    speeds = draw_or_resign_cfg.lookup("offer_draw_clock_advantage_speeds") or ["bullet", "blitz"]
+    if game.speed not in speeds:
+        return True
+
+    white_time = game.state.get("wtime")
+    black_time = game.state.get("btime")
+    if white_time is None or black_time is None:
+        return True
+
+    my_time = int(white_time if game.is_white else black_time)
+    opponent_time = int(black_time if game.is_white else white_time)
+    opponent_threshold = int(draw_or_resign_cfg.lookup("offer_draw_clock_advantage_opponent_ms") or 0)
+    min_advantage = int(draw_or_resign_cfg.lookup("offer_draw_clock_advantage_min_ms") or 0)
+    if opponent_time <= opponent_threshold and my_time - opponent_time >= min_advantage:
+        accept_min_score = int(draw_or_resign_cfg.lookup("offer_draw_clock_advantage_accept_min_score_cp") or 0)
+        if draw_offered and accept_min_score > 0 and (current_score_cp is None or current_score_cp < accept_min_score):
+            logger.info("Accepting normal draw offer despite clock edge because bot score "
+                        f"{current_score_cp} cp is below {accept_min_score} cp.")
+            return True
+
+        action = "Declining" if draw_offered else "Skipping"
+        logger.info(f"{action} normal draw offer because opponent has "
+                    f"{msec_str(msec(opponent_time))} and bot has {msec_str(msec(my_time))}.")
+        return False
+
+    return True
+
+
+def get_game_specific_polyglot_cfg(polyglot_cfg: Configuration, game: model.Game) -> Configuration:
+    """Overlay opponent-specific polyglot settings on top of the base configuration."""
+    opponent_selection_cfg = polyglot_cfg.lookup("opponent_selection") or Configuration({})
+    opponent_key = "bot" if game.opponent.is_bot else "human"
+    opponent_cfg = opponent_selection_cfg.lookup(opponent_key) or Configuration({})
+    game_cfg = polyglot_cfg | opponent_cfg
+    color_selection_cfg = game_cfg.lookup("color_selection") or Configuration({})
+    color_cfg = color_selection_cfg.lookup(game.my_color) or Configuration({})
+    return game_cfg | color_cfg
+
+
+def board_matches_san_sequence(board: chess.Board, san_moves: str) -> bool:
+    """Return whether the board position follows the configured SAN move sequence."""
+    reference_board = chess.Board()
+    try:
+        for san in san_moves.split():
+            reference_board.push_san(san)
+    except ValueError:
+        logger.warning(f"Ignoring invalid polyglot avoid_moves sequence: {san_moves}")
+        return False
+
+    return (reference_board.board_fen() == board.board_fen()
+            and reference_board.turn == board.turn
+            and reference_board.castling_rights == board.castling_rights
+            and reference_board.ep_square == board.ep_square)
+
+
+def get_polyglot_avoid_moves(board: chess.Board, polyglot_cfg: Configuration) -> set[chess.Move]:
+    """Parse configured book moves to avoid in the current position."""
+    avoid_rules = polyglot_cfg.lookup("avoid_moves") or []
+    avoid_moves: set[chess.Move] = set()
+    if not isinstance(avoid_rules, list):
+        logger.warning("Ignoring engine:polyglot:avoid_moves because it is not a list.")
+        return avoid_moves
+
+    for rule in avoid_rules:
+        if not isinstance(rule, dict):
+            logger.warning("Ignoring invalid engine:polyglot:avoid_moves rule because it is not a dictionary.")
+            continue
+
+        after_moves = rule.get("after", "")
+        moves = rule.get("moves", [])
+        if not isinstance(after_moves, str) or not isinstance(moves, list):
+            logger.warning("Ignoring invalid engine:polyglot:avoid_moves rule shape.")
+            continue
+
+        if not board_matches_san_sequence(board, after_moves):
+            continue
+
+        for san in moves:
+            if not isinstance(san, str):
+                continue
+            try:
+                avoid_moves.add(board.parse_san(san))
+            except ValueError:
+                logger.warning(f"Ignoring invalid polyglot avoid_moves move {san} after {after_moves}.")
+
+    return avoid_moves
 
 
 def get_book_move(board: chess.Board, game: model.Game,
                   polyglot_cfg: Configuration) -> chess.engine.PlayResult:
     """Get a move from an opening book."""
     no_book_move = chess.engine.PlayResult(None, None)
+    polyglot_cfg = get_game_specific_polyglot_cfg(polyglot_cfg, game)
     use_book = polyglot_cfg.enabled
-    max_game_length = polyglot_cfg.max_depth * 2 - 1
+    max_depth_by_speed = polyglot_cfg.lookup("max_depth_by_speed") or Configuration({})
+    speed_max_depth = max_depth_by_speed.lookup(game.speed) if game.speed else None
+    max_depth = speed_max_depth if speed_max_depth is not None else polyglot_cfg.max_depth
+    max_game_length = max_depth * 2 - 1
     if not use_book or len(board.move_stack) > max_game_length:
         return no_book_move
+
+    current_ply = len(board.move_stack)
+    lockout_until = polyglot_book_lockout_until.get(game.id, 0)
+    if current_ply < lockout_until:
+        logger.info(f"Skipping polyglot book for game {game.id} until ply {lockout_until} "
+                    "after avoid_moves exhausted book moves.")
+        return no_book_move
+    if lockout_until:
+        polyglot_book_lockout_until.pop(game.id, None)
 
     if board.chess960:
         variant = "chess960"
@@ -753,7 +1478,9 @@ def get_book_move(board: chess.Board, game: model.Game,
         variant = "standard" if board.uci_variant == "chess" else str(board.uci_variant)
 
     change_value_to_list(polyglot_cfg.config, "book", key=variant)
-    books = polyglot_cfg.book.lookup(variant)
+    books = list(polyglot_cfg.book.lookup(variant))
+    random.shuffle(books)
+    avoid_exhausted_book = False
 
     for book in books:
         with chess.polyglot.open_reader(book) as reader:
@@ -761,31 +1488,46 @@ def get_book_move(board: chess.Board, game: model.Game,
                 selection = polyglot_cfg.selection
                 min_weight = polyglot_cfg.min_weight
                 normalization = polyglot_cfg.normalization
-                weights = [entry.weight for entry in reader.find_all(board)]
+                entries = list(reader.find_all(board))
+                avoid_moves = get_polyglot_avoid_moves(board, polyglot_cfg)
+                if avoid_moves:
+                    entries_before_avoid = entries
+                    entries = [entry for entry in entries if entry.move not in avoid_moves]
+                    avoid_exhausted_book = avoid_exhausted_book or bool(entries_before_avoid) and not entries
+
+                weights = [entry.weight for entry in entries]
                 scalar = (sum(weights) if normalization == "sum" and weights else
                           max(weights) if normalization == "max" and weights else 100)
                 min_weight = min_weight * scalar / 100
+                entries = [entry for entry in entries if entry.weight >= min_weight]
 
-                match selection:
-                    case "weighted_random":
-                        move = reader.weighted_choice(board).move
-                    case "uniform_random":
-                        move = reader.choice(board, minimum_weight=min_weight).move
-                    case "best_move":
-                        move = reader.find(board, minimum_weight=min_weight).move
-            except IndexError:
-                # python-chess raises "IndexError" if no entries found.
+                if selection == "weighted_random":
+                    weights = [entry.weight for entry in entries]
+                    move = random.choices(entries, weights=weights, k=1)[0].move
+                elif selection == "uniform_random":
+                    move = random.choice(entries).move
+                elif selection == "best_move":
+                    move = max(entries, key=lambda entry: entry.weight).move
+            except (IndexError, ValueError):
+                # python-chess raises IndexError if no entries are found; max() raises ValueError after filtering.
                 move = None
 
         if move is not None:
             logger.info(f"Got move {move} from book {book} for game {game.id}")
             return chess.engine.PlayResult(move, None, {"string": "lichess-bot-source:Opening Book"})
 
+    lockout_plies = polyglot_cfg.lookup("book_exit_lockout_plies") or 0
+    if avoid_exhausted_book and lockout_plies > 0:
+        polyglot_book_lockout_until[game.id] = current_ply + lockout_plies
+        logger.info(f"Will skip polyglot book for game {game.id} until ply "
+                    f"{polyglot_book_lockout_until[game.id]} after avoid_moves exhausted book moves.")
+
     return no_book_move
 
 
 def get_online_move(li: lichess.Lichess, board: chess.Board, game: model.Game, online_moves_cfg: Configuration,
-                    draw_or_resign_cfg: Configuration) -> chess.engine.PlayResult | list[chess.Move]:
+                    draw_or_resign_cfg: Configuration,
+                    incoming_draw_offered: bool | None = None) -> chess.engine.PlayResult | list[chess.Move]:
     """
     Get a move from an online source.
 
@@ -796,7 +1538,16 @@ def get_online_move(li: lichess.Lichess, board: chess.Board, game: model.Game, o
     if best_move is not None:
         can_offer_draw = draw_or_resign_cfg.offer_draw_enabled
         offer_draw_for_zero = draw_or_resign_cfg.offer_draw_for_egtb_zero
-        offer_draw = can_offer_draw and offer_draw_for_zero and wdl == 0
+        if incoming_draw_offered is None:
+            incoming_draw_offered = check_for_draw_offer(game)
+        draw_offered = incoming_draw_offered and wdl == 0
+        clock_allows_draw = normal_draw_clock_allows_offer(
+            draw_or_resign_cfg,
+            game,
+            draw_offered,
+            0 if draw_offered else None,
+        )
+        offer_draw = can_offer_draw and offer_draw_for_zero and wdl == 0 and clock_allows_draw
 
         can_resign = draw_or_resign_cfg.resign_enabled
         resign_on_egtb_loss = draw_or_resign_cfg.resign_for_egtb_minus_two
@@ -1019,7 +1770,8 @@ def get_online_egtb_move(li: lichess.Lichess, board: chess.Board, game: model.Ga
 
 
 def get_egtb_move(board: chess.Board, game: model.Game, lichess_bot_tbs: Configuration,
-                  draw_or_resign_cfg: Configuration) -> chess.engine.PlayResult | list[chess.Move]:
+                  draw_or_resign_cfg: Configuration,
+                  incoming_draw_offered: bool | None = None) -> chess.engine.PlayResult | list[chess.Move]:
     """
     Get a move from a local egtb.
 
@@ -1033,7 +1785,16 @@ def get_egtb_move(board: chess.Board, game: model.Game, lichess_bot_tbs: Configu
     if best_move:
         can_offer_draw = draw_or_resign_cfg.offer_draw_enabled
         offer_draw_for_zero = draw_or_resign_cfg.offer_draw_for_egtb_zero
-        offer_draw = bool(can_offer_draw and offer_draw_for_zero and wdl == 0)
+        if incoming_draw_offered is None:
+            incoming_draw_offered = check_for_draw_offer(game)
+        draw_offered = incoming_draw_offered and wdl == 0
+        clock_allows_draw = normal_draw_clock_allows_offer(
+            draw_or_resign_cfg,
+            game,
+            draw_offered,
+            0 if draw_offered else None,
+        )
+        offer_draw = bool(can_offer_draw and offer_draw_for_zero and wdl == 0 and clock_allows_draw)
 
         can_resign = draw_or_resign_cfg.resign_enabled
         resign_on_egtb_loss = draw_or_resign_cfg.resign_for_egtb_minus_two

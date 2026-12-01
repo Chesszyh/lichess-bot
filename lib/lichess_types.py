@@ -158,6 +158,9 @@ class GameType(TypedDict):
     ratingDiff: NotRequired[int]
     pgn: NotRequired[str]
     complete: NotRequired[bool]
+    result_status: NotRequired[str | None]
+    opponent_name: NotRequired[str]
+    opponent_title: NotRequired[str]
 
 
 class ActiveGameRecord(TypedDict):

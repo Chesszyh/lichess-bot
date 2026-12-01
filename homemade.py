@@ -6,6 +6,8 @@ With these classes, bot makers will not have to implement the UCI or XBoard inte
 import chess
 from chess.engine import PlayResult, Limit
 import random
+from lib import model
+from lib.config import Configuration
 from lib.engine_wrapper import MinimalEngine
 from lib.lichess_types import MOVE, HOMEMADE_ARGS_TYPE
 import logging
@@ -26,7 +28,8 @@ class ExampleEngine(MinimalEngine):
 class RandomMove(ExampleEngine):
     """Get a random move."""
 
-    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE) -> PlayResult:  # noqa: ARG002
+    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE | model.Game | Configuration | None,
+               **kwargs: HOMEMADE_ARGS_TYPE | model.Game | Configuration | None) -> PlayResult:  # noqa: ARG002
         """Choose a random move."""
         return PlayResult(random.choice(list(board.legal_moves)), None)
 
@@ -34,7 +37,8 @@ class RandomMove(ExampleEngine):
 class Alphabetical(ExampleEngine):
     """Get the first move when sorted by san representation."""
 
-    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE) -> PlayResult:  # noqa: ARG002
+    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE | model.Game | Configuration | None,
+               **kwargs: HOMEMADE_ARGS_TYPE | model.Game | Configuration | None) -> PlayResult:  # noqa: ARG002
         """Choose the first move alphabetically."""
         moves = list(board.legal_moves)
         moves.sort(key=board.san)
@@ -44,7 +48,8 @@ class Alphabetical(ExampleEngine):
 class FirstMove(ExampleEngine):
     """Get the first move when sorted by uci representation."""
 
-    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE) -> PlayResult:  # noqa: ARG002
+    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE | model.Game | Configuration | None,
+               **kwargs: HOMEMADE_ARGS_TYPE | model.Game | Configuration | None) -> PlayResult:  # noqa: ARG002
         """Choose the first move alphabetically in uci representation."""
         moves = list(board.legal_moves)
         moves.sort(key=str)
@@ -63,7 +68,9 @@ class ComboEngine(ExampleEngine):
                time_limit: Limit,
                ponder: bool,  # noqa: ARG002
                draw_offered: bool,
-               root_moves: MOVE) -> PlayResult:
+               root_moves: MOVE,
+               game: model.Game | None = None,  # noqa: ARG002
+               engine_cfg: Configuration | None = None) -> PlayResult:  # noqa: ARG002
         """
         Choose a move using multiple different methods.
 

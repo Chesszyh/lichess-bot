@@ -10,11 +10,12 @@ import traceback
 from collections import defaultdict
 import datetime
 import contextlib
+import time
 from lib.timer import Timer, seconds, sec_str
 from typing import cast
 import chess.engine
 from lib.lichess_types import (UserProfileType, REQUESTS_PAYLOAD_TYPE, GameType, PublicDataType, OnlineType,
-                       ChallengeType, TOKEN_TESTS_TYPE, BackoffDetails)
+                       ChallengeType, TOKEN_TESTS_TYPE, TokenTestType, BackoffDetails)
 
 
 ENDPOINTS = {
@@ -23,6 +24,7 @@ ENDPOINTS = {
     "stream": "/api/bot/game/stream/{}",
     "stream_event": "/api/stream/event",
     "move": "/api/bot/game/{}/move/{}",
+    "draw": "/api/bot/game/{}/draw/{}",
     "takeback": "/api/bot/game/{}/takeback/{}",
     "chat": "/api/bot/game/{}/chat",
     "abort": "/api/bot/game/{}/abort",
@@ -36,13 +38,22 @@ ENDPOINTS = {
     "cancel": "/api/challenge/{}/cancel",
     "status": "/api/users/status",
     "public_data": "/api/user/{}",
-    "token_test": "/api/token/test"
+    "token_test": "/api/token/test",
+    "team_arenas": "/api/team/{}/arena",
+    "user_teams": "/api/team/of/{}",
+    "join_team": "/team/{}/join",
+    "join_arena": "/api/tournament/{}/join"
 }
 
 
 logger = logging.getLogger(__name__)
 
 MAX_CHAT_MESSAGE_LEN = 140  # The maximum characters in a chat message.
+DEFAULT_POST_TIMEOUT_SECONDS = 2
+ARENA_GET_TIMEOUT_SECONDS = 10
+TOKEN_TEST_POST_TIMEOUT_SECONDS = 10
+MOVE_POST_TIMEOUT_SECONDS = 5
+MOVE_POST_RETRY_MAX_TIME_SECONDS = 8
 
 
 class Stop:
@@ -139,8 +150,10 @@ class Lichess:
         }
         self.baseUrl = url
         self.session = requests.Session()
+        self.session.trust_env = False
         self.session.headers.update(self.header)
         self.other_session = requests.Session()
+        self.other_session.trust_env = False
         self.set_user_agent("?")
         self.logging_level = logging_level
         self.max_retries = max_retries
@@ -148,8 +161,7 @@ class Lichess:
         self.challenge_rate_limit_backoff = seconds(60)
 
         # Confirm that the OAuth token has the proper permission to play on lichess
-        token_response = cast(TOKEN_TESTS_TYPE, self.api_post("token_test", data=token))
-        token_info = token_response.get(token)
+        token_info = self.get_token_info(token)
 
         if not token_info:
             raise RuntimeError("There was an error in retrieving information about the bot's token. "
@@ -161,6 +173,31 @@ class Lichess:
             raise RuntimeError("Please use an API access token for your bot that "
                                'has the scope "Play games with the bot API (bot:play)". '
                                f"The current token has: {scopes}.")
+
+    def get_token_info(self, token: str) -> TokenTestType | None:
+        """Validate the OAuth token, tolerating transient empty token-test responses."""
+        for attempt in range(1, 4):
+            token_response = cast(TOKEN_TESTS_TYPE, self.api_post("token_test", data=token))
+            token_info = token_response.get(token) if isinstance(token_response, dict) else None
+            if token_info:
+                return token_info
+
+            logger.warning("Token test response did not include the submitted token. Retrying validation "
+                           f"({attempt}/3).")
+            time.sleep(1)
+
+        try:
+            profile = cast(UserProfileType, self.api_get_json("profile"))
+        except Exception:
+            logger.exception("Fallback token validation using /api/account failed.")
+            return None
+
+        if profile.get("title") == "BOT":
+            logger.warning("Token test response still did not include the submitted token, but /api/account "
+                           "validated a BOT account. Continuing startup.")
+            return {"scopes": "bot:play", "userId": profile.get("id", "")}
+
+        return None
 
     @backoff.on_exception(backoff.constant,
                           (RemoteDisconnected, RequestsConnectionError, HTTPError, ReadTimeout),
@@ -197,8 +234,9 @@ class Lichess:
         return response
 
     def api_get_json(self, endpoint_name: str, *template_args: str,
-                     params: dict[str, str] | None = None
-                     ) -> PublicDataType | UserProfileType | dict[str, list[GameType]]:
+                     params: dict[str, str] | None = None,
+                     timeout: int = 2
+                     ) -> PublicDataType | UserProfileType | dict[str, list[GameType]] | list[dict[str, str]]:
         """
         Send a GET to the lichess.org endpoints that return a JSON.
 
@@ -207,12 +245,13 @@ class Lichess:
         :param params: Parameters sent to lichess.org.
         :return: lichess.org's response in a dict.
         """
-        response = self.api_get(endpoint_name, *template_args, params=params)
-        json_response: PublicDataType | UserProfileType | dict[str, list[GameType]] = response.json()
+        response = self.api_get(endpoint_name, *template_args, params=params, timeout=timeout)
+        json_response: PublicDataType | UserProfileType | dict[str, list[GameType]] | list[dict[str, str]] = response.json()
         return json_response
 
     def api_get_list(self, endpoint_name: str, *template_args: str,
-                     params: dict[str, str] | None = None) -> list[UserProfileType]:
+                     params: dict[str, str] | None = None,
+                     timeout: int = 2) -> list[UserProfileType]:
         """
         Send a GET to the lichess.org endpoints that return a list containing JSON.
 
@@ -221,12 +260,13 @@ class Lichess:
         :param params: Parameters sent to lichess.org.
         :return: lichess.org's response in a list of dicts.
         """
-        response = self.api_get(endpoint_name, *template_args, params=params)
+        response = self.api_get(endpoint_name, *template_args, params=params, timeout=timeout)
         json_response: list[UserProfileType] = response.json()
         return json_response
 
     def api_get_raw(self, endpoint_name: str, *template_args: str,
-                    params: dict[str, str] | None = None) -> str:
+                    params: dict[str, str] | None = None,
+                    timeout: int = 2) -> str:
         """
         Send a GET to lichess.org that returns plain text (UTF-8).
 
@@ -235,7 +275,7 @@ class Lichess:
         :param params: Parameters sent to lichess.org.
         :return: The text of lichess.org's response.
         """
-        response = self.api_get(endpoint_name, *template_args, params=params)
+        response = self.api_get(endpoint_name, *template_args, params=params, timeout=timeout)
         return response.text
 
     @backoff.on_exception(backoff.constant,
@@ -266,10 +306,50 @@ class Lichess:
         :param raise_for_status: Whether to raise an exception if the response contains an error code.
         :return: lichess.org's response in a dict.
         """
+        timeout = TOKEN_TEST_POST_TIMEOUT_SECONDS if endpoint_name == "token_test" else DEFAULT_POST_TIMEOUT_SECONDS
+        return self._api_post_once(endpoint_name,
+                                   *template_args,
+                                   data=data,
+                                   headers=headers,
+                                   params=params,
+                                   payload=payload,
+                                   raise_for_status=raise_for_status,
+                                   timeout=timeout)
+
+    @backoff.on_exception(backoff.constant,
+                          (RemoteDisconnected, RequestsConnectionError, HTTPError, ReadTimeout),
+                          max_time=lambda: MOVE_POST_RETRY_MAX_TIME_SECONDS,
+                          interval=0.1,
+                          giveup=is_final,
+                          on_backoff=backoff_handler,
+                          backoff_log_level=logging.DEBUG,
+                          giveup_log_level=logging.DEBUG)
+    def api_post_move(self,
+                      game_id: str,
+                      move_uci: str,
+                      *,
+                      params: dict[str, str] | None = None) -> ChallengeType | TOKEN_TESTS_TYPE | None:
+        """Submit a move with a short retry budget so bullet clocks are not consumed by network stalls."""
+        return self._api_post_once("move",
+                                   game_id,
+                                   move_uci,
+                                   params=params,
+                                   timeout=MOVE_POST_TIMEOUT_SECONDS)
+
+    def _api_post_once(self,
+                       endpoint_name: str,
+                       *template_args: str,
+                       data: str | dict[str, str] | None = None,
+                       headers: dict[str, str] | None = None,
+                       params: dict[str, str] | None = None,
+                       payload: REQUESTS_PAYLOAD_TYPE | None = None,
+                       raise_for_status: bool = True,
+                       timeout: int = DEFAULT_POST_TIMEOUT_SECONDS) -> ChallengeType | TOKEN_TESTS_TYPE | None:
+        """Send one POST attempt to lichess.org."""
         logging.getLogger("backoff").setLevel(self.logging_level)
         path_template = self.get_path_template(endpoint_name)
         url = urljoin(self.baseUrl, path_template.format(*template_args))
-        response = self.session.post(url, data=data, headers=headers, params=params, json=payload, timeout=2)
+        response = self.session.post(url, data=data, headers=headers, params=params, json=payload, timeout=timeout)
 
         if endpoint_name == "challenge":
             return self.handle_challenge(response)
@@ -363,8 +443,17 @@ class Lichess:
         :param game_id: The id of the game.
         :param move: The move to make.
         """
-        self.api_post("move", game_id, str(move.move),
-                      params={"offeringDraw": str(move.draw_offered).lower()})
+        self.api_post_move(game_id, str(move.move),
+                           params={"offeringDraw": str(move.draw_offered).lower()})
+
+    def accept_draw(self, game_id: str, accept: bool) -> bool:
+        """Answer an opponent's draw offer."""
+        self.api_post("draw", game_id, "yes" if accept else "no")
+        if accept:
+            logger.info("Accepted opponent's draw offer.")
+        else:
+            logger.info("Declined opponent's draw offer.")
+        return accept
 
     def accept_takeback(self, game_id: str, accept: bool) -> bool:
         """Answer an opponent's move takeback request."""
@@ -463,6 +552,55 @@ class Lichess:
             return list(map(json.loads, online_bots))
         except Exception:
             return []
+
+    def get_user_teams(self, username: str) -> list[dict[str, str]]:
+        """Get teams a user belongs to."""
+        return cast(list[dict[str, str]], self.api_get_json("user_teams", username, timeout=ARENA_GET_TIMEOUT_SECONDS))
+
+    def join_team(self, team_id: str, message: str = "", password: str | None = None) -> None:
+        """Request to join a team."""
+        data = {}
+        if message:
+            data["message"] = message
+        if password:
+            data["password"] = password
+        response = self.api_post("join_team",
+                                 team_id,
+                                 data=data,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                                 raise_for_status=False)
+        if isinstance(response, dict) and response.get("error"):
+            raise RuntimeError(response["error"])
+
+    def get_team_arenas(self, team_id: str, status: str = "started", max_tournaments: int = 20) -> list[dict[str, object]]:
+        """Get team arena tournaments."""
+        params = {"status": status, "max": str(max_tournaments)}
+        try:
+            arenas_str = self.api_get_raw("team_arenas", team_id, params=params, timeout=ARENA_GET_TIMEOUT_SECONDS)
+            arenas = list(filter(bool, arenas_str.split("\n")))
+            return list(map(json.loads, arenas))
+        except Exception:
+            return []
+
+    def join_arena(self,
+                   tournament_id: str,
+                   *,
+                   team: str | None = None,
+                   password: str | None = None,
+                   pair_me_asap: bool = True) -> None:
+        """Join or refresh pairing in an arena tournament."""
+        data: dict[str, str] = {"pairMeAsap": str(pair_me_asap).lower()}
+        if team:
+            data["team"] = team
+        if password:
+            data["password"] = password
+        response = self.api_post("join_arena",
+                                 tournament_id,
+                                 data=data,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                                 raise_for_status=False)
+        if isinstance(response, dict) and response.get("error"):
+            raise RuntimeError(response["error"])
 
     def challenge(self, username: str, payload: REQUESTS_PAYLOAD_TYPE) -> ChallengeType:
         """Create a challenge."""

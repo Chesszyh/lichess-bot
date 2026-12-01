@@ -18,7 +18,8 @@ class ScholarsMate(ExampleEngine):
         super().__init__(commands, options, stderr, draw_or_resign, game, debug, **popen_args)
 
     def search(self, board: chess.Board, time_limit: chess.engine.Limit, ponder: bool, draw_offered: bool,
-               root_moves: MOVE) -> chess.engine.PlayResult:
+               root_moves: MOVE, game: model.Game | None = None,
+               engine_cfg: Configuration | None = None) -> chess.engine.PlayResult:
         """Get the next scholar's mate move."""
         move_number = len(board.move_stack)
         move = board.parse_uci(scholars_mate[move_number])
